@@ -92,15 +92,16 @@ def publish(
     assert response.status_code == 201
 
 
-def grant_invoke(skill_id: str) -> None:
+def grant_invoke(*skill_ids: str) -> None:
     with psycopg.connect(DATABASE_URL) as connection:
-        connection.execute(
-            "INSERT INTO grants "
-            "(grant_id, principal_id, action, resource_type, resource_id, effect, status, "
-            "created_at) VALUES (%s, 'incident-harness', 'invoke', 'skill', %s, 'allow', "
-            "'active', now())",
-            (f"grant-resolution-{skill_id}", f"{skill_id}@1.0.0"),
-        )
+        for skill_id in skill_ids:
+            connection.execute(
+                "INSERT INTO grants "
+                "(grant_id, principal_id, action, resource_type, resource_id, effect, status, "
+                "created_at) VALUES (%s, 'incident-harness', 'invoke', 'skill', %s, 'allow', "
+                "'active', now())",
+                (f"grant-resolution-{skill_id}", f"{skill_id}@1.0.0"),
+            )
 
 
 def activate(client: TestClient, skill_id: str, status: str) -> None:
@@ -118,19 +119,49 @@ def test_exact_version_read_authorizes_before_content_and_audits_metadata_only(
     private_instructions = "PRIVATE_SKILL_INSTRUCTIONS_RESOLUTION_331"
     publish(client, "authorized-root-skill", private_instructions)
     publish(client, "inactive-root-skill", "PRIVATE_INACTIVE_SKILL_INSTRUCTIONS_331")
-    publish(client, "ungranted-dependency", "PRIVATE_DEPENDENCY_INSTRUCTIONS_331")
+    publish(client, "direct-dependency-skill", "PRIVATE_DEPENDENCY_INSTRUCTIONS_331")
     publish(
         client,
         "dependency-bearing-root",
         "PRIVATE_DEPENDENCY_ROOT_INSTRUCTIONS_331",
-        dependencies=[{"skill_id": "ungranted-dependency", "version": "1.0.0"}],
+        dependencies=[{"skill_id": "direct-dependency-skill", "version": "1.0.0"}],
+    )
+    publish(client, "ungranted-dependency", "PRIVATE_UNGRANTED_DEPENDENCY_331")
+    publish(
+        client,
+        "ungranted-dependency-root",
+        "PRIVATE_UNGRANTED_ROOT_331",
+        dependencies=[
+            {"skill_id": "direct-dependency-skill", "version": "1.0.0"},
+            {"skill_id": "ungranted-dependency", "version": "1.0.0"},
+        ],
+    )
+    publish(
+        client,
+        "nested-dependency-skill",
+        "PRIVATE_NESTED_DEPENDENCY_331",
+        [{"skill_id": "hidden-transitive-skill", "version": "1.0.0"}],
+    )
+    publish(
+        client,
+        "nested-dependency-root",
+        "PRIVATE_NESTED_ROOT_331",
+        dependencies=[{"skill_id": "nested-dependency-skill", "version": "1.0.0"}],
     )
     activate(client, "authorized-root-skill", "active")
     grant_invoke("authorized-root-skill")
     activate(client, "inactive-root-skill", "inactive")
-    activate(client, "ungranted-dependency", "active")
-    activate(client, "dependency-bearing-root", "active")
-    grant_invoke("dependency-bearing-root")
+    for skill_id in (
+        "direct-dependency-skill",
+        "dependency-bearing-root",
+        "ungranted-dependency",
+        "ungranted-dependency-root",
+        "nested-dependency-skill",
+        "nested-dependency-root",
+    ):
+        activate(client, skill_id, "active")
+    grant_invoke("dependency-bearing-root", "direct-dependency-skill")
+    grant_invoke("ungranted-dependency-root", "nested-dependency-root", "nested-dependency-skill")
     grant_invoke("inactive-root-skill")
 
     exact = client.get(
@@ -143,6 +174,12 @@ def test_exact_version_read_authorizes_before_content_and_audits_metadata_only(
     dependency_bearing = client.get(
         "/v1/skills/dependency-bearing-root/1.0.0/resolve", headers=headers(INCIDENT_KEY)
     )
+    ungranted = client.get(
+        "/v1/skills/ungranted-dependency-root/1.0.0/resolve", headers=headers(INCIDENT_KEY)
+    )
+    nested = client.get(
+        "/v1/skills/nested-dependency-root/1.0.0/resolve", headers=headers(INCIDENT_KEY)
+    )
     inactive = client.get(
         "/v1/skills/inactive-root-skill/1.0.0/resolve", headers=headers(INCIDENT_KEY)
     )
@@ -151,18 +188,50 @@ def test_exact_version_read_authorizes_before_content_and_audits_metadata_only(
     assert exact.json()["skill"]["skill_id"] == "authorized-root-skill"
     assert exact.json()["skill"]["version"] == "1.0.0"
     assert exact.json()["skill"]["manifest"]["instructions"] == private_instructions
+    assert exact.json()["dependencies"] == []
+    assert dependency_bearing.status_code == 200, dependency_bearing.text
+    assert dependency_bearing.json()["dependencies"][0]["skill_id"] == "direct-dependency-skill"
+    assert (
+        dependency_bearing.json()["dependencies"][0]["manifest"]["instructions"]
+        == "PRIVATE_DEPENDENCY_INSTRUCTIONS_331"
+    )
+    activate(client, "direct-dependency-skill", "inactive")
+    inactive_dependency = client.get(
+        "/v1/skills/dependency-bearing-root/1.0.0/resolve", headers=headers(INCIDENT_KEY)
+    )
+    assert inactive_dependency.status_code == 404
+    activate(client, "direct-dependency-skill", "active")
+    resumed_dependency = client.get(
+        "/v1/skills/dependency-bearing-root/1.0.0/resolve", headers=headers(INCIDENT_KEY)
+    )
+    assert resumed_dependency.status_code == 200
+    assert resumed_dependency.json()["dependencies"][0]["version"] == "1.0.0"
 
     expected_error = dict(
         code="resource_not_found", message="The requested resource was not found."
     )
-    for denied in (unauthorized, absent, inactive, dependency_bearing):
+    for denied in (unauthorized, absent, inactive, inactive_dependency, ungranted, nested):
         assert denied.status_code == 404 and denied.json()["error"] == expected_error
-    dependency_body = json.dumps(dependency_bearing.json())
-    assert "PRIVATE_DEPENDENCY_ROOT_INSTRUCTIONS_331" not in dependency_body
-    assert "PRIVATE_DEPENDENCY_INSTRUCTIONS_331" not in dependency_body
-    assert "ungranted-dependency" not in dependency_body
+    hidden_bodies = json.dumps((ungranted.json(), nested.json()))
+    assert "PRIVATE_UNGRANTED_ROOT_331" not in hidden_bodies
+    assert "PRIVATE_DEPENDENCY_INSTRUCTIONS_331" not in hidden_bodies
+    assert "PRIVATE_UNGRANTED_DEPENDENCY_331" not in hidden_bodies
+    assert "PRIVATE_NESTED_ROOT_331" not in hidden_bodies
+    assert "PRIVATE_NESTED_DEPENDENCY_331" not in hidden_bodies
+    assert "direct-dependency-skill" not in hidden_bodies
+    assert "hidden-transitive-skill" not in hidden_bodies
 
-    responses = (exact, unauthorized, absent, inactive, dependency_bearing)
+    responses = (
+        exact,
+        unauthorized,
+        absent,
+        inactive,
+        dependency_bearing,
+        inactive_dependency,
+        resumed_dependency,
+        ungranted,
+        nested,
+    )
     request_ids = {response.json()["request_id"] for response in responses}
     with psycopg.connect(DATABASE_URL) as connection:
         rows = connection.execute(
@@ -180,7 +249,11 @@ def test_exact_version_read_authorizes_before_content_and_audits_metadata_only(
     dependency_audit = next(
         row for row in rows if row[2]["request_id"] == dependency_bearing.json()["request_id"]
     )
-    assert dependency_audit[7:] == (404, "error", "resource_not_found")
+    assert dependency_audit[7:] == (200, "success", "grant_matched")
+    ungranted_audit = next(
+        row for row in rows if row[2]["request_id"] == ungranted.json()["request_id"]
+    )
+    assert ungranted_audit[7:] == (404, "denied", "no_matching_grant")
     assert all(
         instruction not in audit_json
         for instruction in (
@@ -188,5 +261,9 @@ def test_exact_version_read_authorizes_before_content_and_audits_metadata_only(
             "PRIVATE_INACTIVE_SKILL_INSTRUCTIONS_331",
             "PRIVATE_DEPENDENCY_ROOT_INSTRUCTIONS_331",
             "PRIVATE_DEPENDENCY_INSTRUCTIONS_331",
+            "PRIVATE_UNGRANTED_ROOT_331",
+            "PRIVATE_UNGRANTED_DEPENDENCY_331",
+            "PRIVATE_NESTED_ROOT_331",
+            "PRIVATE_NESTED_DEPENDENCY_331",
         )
     )
