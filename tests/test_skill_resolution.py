@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+from unittest.mock import patch
 
 import psycopg
 import pytest
@@ -12,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from sre_agent.application import create_application
 from sre_agent.persistence.database import Database
+from sre_agent.persistence.repositories import SkillVersionRepository
 from sre_agent.persistence.seeds import SeedSettings, seed
 from sre_agent.settings import Settings
 
@@ -167,9 +169,20 @@ def test_exact_version_read_authorizes_before_content_and_audits_metadata_only(
     exact = client.get(
         "/v1/skills/authorized-root-skill/1.0.0/resolve", headers=headers(INCIDENT_KEY)
     )
-    unauthorized = client.get(
-        "/v1/skills/authorized-root-skill/1.0.0/resolve", headers=headers(RESTRICTED_KEY)
-    )
+    content_lookups: list[tuple[str, str]] = []
+    original_get = SkillVersionRepository.get
+
+    async def record_content_lookup(
+        repository: SkillVersionRepository, skill_id: str, version: str
+    ):
+        content_lookups.append((skill_id, version))
+        return await original_get(repository, skill_id, version)
+
+    with patch.object(SkillVersionRepository, "get", new=record_content_lookup):
+        unauthorized = client.get(
+            "/v1/skills/authorized-root-skill/1.0.0/resolve", headers=headers(RESTRICTED_KEY)
+        )
+    assert content_lookups == []
     absent = client.get("/v1/skills/absent-root-skill/1.0.0/resolve", headers=headers(INCIDENT_KEY))
     dependency_bearing = client.get(
         "/v1/skills/dependency-bearing-root/1.0.0/resolve", headers=headers(INCIDENT_KEY)
