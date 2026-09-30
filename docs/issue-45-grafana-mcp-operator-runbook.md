@@ -66,13 +66,15 @@ API, not the harness. Keep that boundary unchanged.
   by this probe's `--reconcile <report> --witness <file>` mode. It consumes a
   separately operator-validated witness without network access; it does not
   capture counters or independently establish witness provenance or semantics.
-- Harness boundary targets, including connect-only proxy/admin probes.
+- P7 directly probes only supplied service-name, IP and published HTTP targets;
+  proxy/admin checks and independent binding/topology evidence remain pending.
 - Metric capture → log signal capture → offline two-cycle verification.
 
 The gateway probe is `scripts/demo_mcp_gateway_probe.mjs`; it does not directly
 connect to Grafana MCP. Signal capture
-in `scripts/demo_signal_cycles.mjs` and boundary updates to `scripts/demo_mcp_probe.mjs`
-remain planned, with their matching E2E tests. No future-stage command is prescribed here.
+in `scripts/demo_signal_cycles.mjs` remain planned. The current direct-only
+boundary CLI is `scripts/demo_mcp_probe.mjs`; proxy/admin and full CA4/CA5 proof
+remain pending. No future-stage command is prescribed here.
 Each stage must retain behavior, tests, operator documentation and its own proof.
 
 ## Delivery and evidence boundaries
@@ -182,6 +184,18 @@ Repeat the controlled test with the cached pinned image and the P4 networkless
 Docker command above. This exercises loopback fixtures only; it is not live
 gateway, Grafana/MCP, upstream-counter, or CA1–CA8 acceptance evidence. No
 provider credential, stack, build, pull, or network is needed.
+
+## P7: supplied direct-target boundary check
+
+For an explicitly authorized harness target, supply `MCP_PROBE_HOST` (one DNS name),
+`MCP_PROBE_PORT`, `MCP_IPS` (bounded IPv4/IPv6 list), and
+`MCP_PUBLISHED_ENDPOINTS` (bounded HTTP(S) origins). The CLI issues unauthenticated
+GETs to the fixed `/healthz` path, does not follow redirects, and reports only
+target kind/status/HTTP status. Any HTTP response is reachable and fails with exit 1;
+blocked, missing, or invalid inventory is `unverified` with exit 2, never an isolation
+pass. This direct-only check does not probe proxy/admin routes, prove host binding or
+network topology, establish provider-token/marker handling, or close CA4/CA5.
+See the [P7 controlled report](evidence/issue-45-pr06/report.md).
 
 ## P6: offline upstream-witness reconciliation
 
