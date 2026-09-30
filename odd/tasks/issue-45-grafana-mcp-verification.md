@@ -33,7 +33,7 @@ The integrated demo can query Grafana MCP directly, while the gateway has govern
 ## TDD
 
 - Mode: strict
-- Source: repository `AGENTS.md` (`Strict TDD Mode: enabled`)
+- Source: the issue #45 handoff packet and its `OPERATING-RULES.md` operating rules; the repository `AGENTS.md` does not itself state a TDD mode.
 - Runner: use the existing Compose `harness` container for Node E2E checks; focused `node --test` checks may support RED/GREEN locally but cannot substitute for the real harness run. Compose needs safe local configuration because it interpolates the complete `.env`.
 
 ## Tasks

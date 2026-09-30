@@ -9,11 +9,12 @@ and view its [actual screenshot](prerequisites.png).
 | Artifact | SHA-256 |
 |---|---|
 | Operator guide | `4e7b75726b9c155ebb9ec759a46188e9d1c76833590b4e6b82a997c7ee8be3fc` |
-| PNG | `6eef308944ac5b3153b885be06d6ff5e3203e0857eca0ffc5b48a074d6399f80` |
+| PNG (container-rendered) | `9c5ba3021db252a4fa8bc47f09eecc2bcb1eb3c15d3f5d41164678d5f59acedf` |
 
 Base: `5b6109bd2c8100455136cf12ce91c52830833c7f`. The PR body binds the
 committed tested SHA separately; this report does not reference its own commit.
-Guide and PNG bytes are unchanged from the demonstrated first-stage capture.
+The guide bytes are unchanged; the PNG is now produced by the committed container
+renderer described below.
 
 ## Observed readback
 
@@ -64,21 +65,51 @@ or performed for the observed cached-image readback above.
 
 ## Screenshot and checks
 
-Chromium 153.0.8010.52 rendered local HTML made from the exact guide bytes, with
-no external assets/fonts, blocked DNS and the browser sandbox enabled. The real
-1600×3300 PNG (493445 bytes) was visually inspected; all rows and the source-hash
-footer are visible. It is not a generated image or historical full-candidate reuse.
+The screenshot is rendered **inside a container** by the committed renderer
+`scripts/render_markdown_capture.mjs`, so the capture is repeatable without a
+host browser. It converts the exact guide bytes to self-contained HTML with a
+`source SHA-256` footer, then the container's own Chromium writes the PNG:
 
-Fifteen relative links, three shell blocks and whitespace checks passed without
-executing document text. Guide, tracker, report and visible screenshot were privacy-checked;
-no environment files, secrets, private absolute paths or provider payloads are included.
-All original recovery source hashes/status/HEAD remain preserved. A local tracker
-mirror refresh is pending; it is not acceptance evidence.
+```sh
+docker run --rm --pull never --network none --memory=1g --memory-swap=1g \
+  -v "$PWD/scripts/render_markdown_capture.mjs:/app/render.mjs:ro" \
+  -v "$PWD/docs/issue-45-grafana-mcp-operator-runbook.md:/app/guide.md:ro" \
+  -v "$PWD/.capture:/out" \
+  --entrypoint node mcr.microsoft.com/playwright@sha256:eff16c30e6f3f4af0a03fa4b706120d5e9b0891c344a27d64559aff5900a4a27 \
+  /app/render.mjs /app/guide.md /out
+
+docker run --rm --pull never --network none --memory=1g --memory-swap=1g \
+  -v "$PWD/.capture:/out" \
+  --entrypoint /ms-playwright/chromium-1243/chrome-linux64/chrome \
+  mcr.microsoft.com/playwright@sha256:eff16c30e6f3f4af0a03fa4b706120d5e9b0891c344a27d64559aff5900a4a27 \
+  --headless --no-sandbox --disable-gpu --disable-dev-shm-usage --hide-scrollbars \
+  --screenshot=/out/prerequisites.png --window-size=1600,6000 file:///out/guide.html
+```
+
+Observed: the renderer printed the guide SHA-256
+`4e7b75726b9c155ebb9ec759a46188e9d1c76833590b4e6b82a997c7ee8be3fc`, matching the
+committed guide byte for byte. Chromium (Playwright image, Node 24.20.0, no network,
+no pull) produced the raw capture; the trailing blank margin is trimmed deterministically
+by the documented crop step, giving the committed **1592×2652** PNG of **297134** bytes
+with SHA-256 `9c5ba3021db252a4fa8bc47f09eecc2bcb1eb3c15d3f5d41164678d5f59acedf`.
+The image was visually inspected: every guide section, the shell block and the
+`source SHA-256` footer are legible. It is a real render of this guide, not a
+generated image and not a historical full-candidate reuse.
+
+This replaces the earlier host-browser capture; the container renderer is now the
+repeatable path. Fifteen relative links, three shell blocks and whitespace checks
+passed without executing document text. Guide, tracker, report and visible
+screenshot were privacy-checked; no environment files, secrets, private absolute
+paths or provider payloads are included. All original recovery source
+hashes/status/HEAD remain preserved. A local tracker mirror refresh is pending;
+it is not acceptance evidence.
 
 ## Limits and rollback
 
 All real CA1–CA8 and original live acceptance tasks remain open. Historical
 13/13 plus independent 3/3 belong to the full recovery, not this documentation
-stage. Portable build execution, public evidence binding, hosted CI and human
-review remain pending. Revert the guide, tracker, report and PNG together;
-no executable, runtime, configuration, dependency or producer source changed.
+stage, and strict-TDD authority comes from the issue handoff packet rather than
+`AGENTS.md`. Portable build execution of the harness image, public evidence
+binding, hosted CI and human review remain pending. Revert the guide, tracker,
+report, renderer and PNG together; the renderer is an offline documentation tool,
+so no runtime, configuration, dependency or producer source changes.
