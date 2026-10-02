@@ -49,6 +49,7 @@ class ConsumptionReservationRepository:
         token_exposure: int | None,
         usd_exposure: Decimal | None,
         created_at: datetime,
+        request_id: str | None = None,
     ) -> ConsumptionReservationRow:
         if created_at.tzinfo is None or created_at.utcoffset() is None:
             raise ValueError("created_at must be timezone-aware")
@@ -63,6 +64,7 @@ class ConsumptionReservationRepository:
             usd_exposure=_bounded_usd(usd_exposure),
             settled_tokens=None,
             settled_usd_cost=None,
+            request_id=request_id,
             state="reserved",
             created_at=created_at.astimezone(UTC),
         )

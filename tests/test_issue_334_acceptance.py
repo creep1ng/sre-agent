@@ -498,3 +498,88 @@ def test_ca10_monthly_budget_counts_reservations_booked_to_any_incident(
     assert statuses == [200]
     assert [row[0] for row in reservations()] == ["ca10-first"]
     assert provider.requests[0].max_output_tokens == 1
+
+
+def test_ca6_settled_incident_consumption_is_charged_once(ca_database: Database) -> None:
+    """A settled incident request must not be subtracted from the budget twice.
+
+    One request settles its reservation and writes its billed cost to the audit
+    trail. The monthly budget reads both, so a naive sum charges the same 0.30
+    twice and denies the next request that the remaining 0.30 actually affords.
+    """
+    seed_incident("ca6-settled")
+    provider = Provider(exact_usage(30))  # billed 0.30, complete and exact
+    gateway = Gateway(provider)
+    before = legacy_month_usd()
+    gateway.put_policy(None, f"{before + Decimal('0.60'):.12f}")
+
+    assert gateway.respond(body=BODY | {"incident_id": "ca6-settled"}).status_code == 200
+    assert legacy_month_usd() == before + Decimal("0.3000")
+    settled = [row for row in reservations() if row[3] == "settled"]
+    assert [Decimal(str(row[5])) for row in settled] == [Decimal("0.3000")]
+
+    # 0.30 of the 0.60 allowance is spent, so one more request must be admitted.
+    admitted = gateway.respond(body=BODY | {"incident_id": "ca6-settled"})
+    assert admitted.status_code == 200
+    # And the allowance must still be enforced, so this is not merely permissive.
+    exhausted = gateway.respond(body=BODY | {"incident_id": "ca6-settled"})
+    assert exhausted.status_code == 429
+    assert audited(exhausted.json()["request_id"]) == "monthly_limit_exceeded"
+
+
+def test_ca6_billed_history_without_usd_reservation_still_counts(
+    ca_database: Database,
+) -> None:
+    """Spend billed while no monthly limit was active must still reduce the budget.
+
+    An incident limit alone books token exposure but no USD exposure, so the audit
+    event is the only record of what that request cost. Once a monthly limit is
+    active it has to be counted, which is what keeps history that has no USD
+    reservation in the total instead of quietly refunding it.
+    """
+    seed_incident("ca6-unreserved")
+    provider = Provider(exact_usage(30))
+    gateway = Gateway(provider)
+    before = legacy_month_usd()
+    gateway.put_policy(PROMPT_TOKENS + COMPLETION_TOKENS + 7, None)
+    assert gateway.respond(body=BODY | {"incident_id": "ca6-unreserved"}).status_code == 200
+    assert legacy_month_usd() == before + Decimal("0.3000")
+    unreserved = [row for row in reservations() if row[3] == "settled"]
+    assert unreserved and unreserved[0][2] is None  # token exposure only, no USD booked
+
+    base = legacy_month_usd()
+    # Exactly one more token-sized request is affordable from the remainder.
+    gateway.put_policy(None, f"{base + Decimal('0.30'):.12f}")
+    assert gateway.respond().status_code == 200
+    denied = gateway.respond()
+    assert denied.status_code == 429
+    assert audited(denied.json()["request_id"]) == "monthly_limit_exceeded"
+
+
+def test_ca6_settled_without_an_audit_record_is_still_charged(ca_database: Database) -> None:
+    """A settlement whose audit append failed must not free the budget.
+
+    Settling happens before the response event is appended, so a settlement can
+    outlive the audit row that would otherwise account for it. The reservation is
+    then the only surviving record and has to keep being charged; dropping it would
+    admit a request the allowance below does not cover.
+    """
+    seed_incident("ca6-orphan")
+    provider = Provider(exact_usage(30))
+    gateway = Gateway(provider)
+    gateway.put_policy(PROMPT_TOKENS + COMPLETION_TOKENS + 7, None)
+    assert gateway.respond(body=BODY | {"incident_id": "ca6-orphan"}).status_code == 200
+    base = legacy_month_usd()
+    # Point the settlement at a request that produced no audit event, which is
+    # what a failed audit append leaves behind.
+    with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+        connection.execute(
+            "UPDATE consumption_reservations SET request_id = 'ca6-orphan-request' "
+            "WHERE state = 'settled'"
+        )
+    # 0.30 is already billed in the audit trail. Budgeting exactly that much again
+    # leaves no room precisely because the orphaned settlement is charged too.
+    gateway.put_policy(None, f"{base + Decimal('0.30'):.12f}")
+    denied = gateway.respond()
+    assert denied.status_code == 429
+    assert audited(denied.json()["request_id"]) == "monthly_limit_exceeded"

@@ -47,6 +47,7 @@ class ConsumptionAdmissionService:
         provider: str,
         catalog: object,
         now: datetime,
+        request_id: str | None = None,
     ) -> AdmissionResult:
         if now.tzinfo is None or now.utcoffset() is None:
             return AdmissionResult(False, None, 0, None, "consumption_bounds_unavailable", False)
@@ -152,6 +153,7 @@ class ConsumptionAdmissionService:
                 token_exposure=token_exposure if incident_limit is not None else None,
                 usd_exposure=usd_exposure if monthly_limit is not None else None,
                 created_at=now,
+                request_id=request_id,
             )
             await session.commit()
             return AdmissionResult(
@@ -215,13 +217,18 @@ class ConsumptionAdmissionService:
         if limit is None:
             return None
         _, legacy_usd = await self._legacy_usage(session, period, following)
-        # The monthly allowance belongs to the workspace, not to one incident.
-        # Exposure booked against any incident is already spent from this month,
-        # so summing only the incident-less rows would let a second incident
-        # admit against money the first one had already reserved.
-        settled = await self._period_sum(session, "settled_usd_cost", period, True)
-        outstanding = await self._period_sum(session, "usd_exposure", period, False)
-        return Decimal(str(limit)) - legacy_usd - _decimal(settled) - _decimal(outstanding)
+        # The monthly allowance belongs to the workspace, not to one incident, so
+        # exposure booked against any incident reduces it.
+        #
+        # Billing is recorded twice for one request: settled_usd_cost here and
+        # billed_usd in the audit event written by the same response. Subtracting
+        # both would charge the spend twice and strand legitimate budget, so a
+        # settled row counts only when its audit event never landed. `_legacy_usage`
+        # stays authoritative for everything billed, which keeps history that has
+        # no reservation at all in the total.
+        unsettled = await self._period_sum(session, "usd_exposure", period, False)
+        unrecorded = await self._settled_without_audit(session, period)
+        return Decimal(str(limit)) - legacy_usd - _decimal(unsettled) - _decimal(unrecorded)
 
     async def _incident_sum(
         self, session: object, column: str, incident_id: str, period: datetime, settled: bool
@@ -245,6 +252,30 @@ class ConsumptionAdmissionService:
             f"SELECT COALESCE(SUM({column}), 0) FROM consumption_reservations "
             "WHERE period_start = :period AND state = :state",
             {"period": period, "state": _reservation_state(settled)},
+        )
+
+    async def _settled_without_audit(self, session: object, period: datetime) -> object:
+        """Settled cost the audit trail never recorded, so nothing else counts it.
+
+        A reservation settles from the same consumption object that the response
+        turns into an audit event, so normally the amount is already inside
+        `_legacy_usage`. If that audit append failed the spend still happened, and
+        the reservation is the only surviving record of it. Rows without a
+        `request_id` predate the link and cannot be matched either way, so they are
+        charged rather than forgiven.
+        """
+        return await self._sum(
+            session,
+            "SELECT COALESCE(SUM(settled_usd_cost), 0) FROM consumption_reservations r "
+            "WHERE r.period_start = :period AND r.state = 'settled' "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM audit_events a"
+            "  WHERE a.operation = 'responses.create' AND a.stage = 'response'"
+            "    AND a.outcome = 'success'"
+            "    AND (a.consumption->>'availability') = 'complete'"
+            "    AND a.correlation->>'request_id' = r.request_id"
+            ")",
+            {"period": period},
         )
 
     async def _sum(self, session: object, statement: str, parameters: dict) -> object:

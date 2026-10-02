@@ -254,7 +254,7 @@ class ResponsesService:  # noqa: E305
         admission = await service.admit(
             incident_id=identifiers.get("incident_id"), model=request.model,
             provider=assignment.inference_provider, catalog=self.endpoint_catalog,
-            now=datetime.now(UTC),
+            now=datetime.now(UTC), request_id=str(request_id),
         )
         if not admission.allowed:
             status = 503 if admission.retryable else 429

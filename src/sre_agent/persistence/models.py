@@ -392,6 +392,10 @@ class ConsumptionReservationRow(Base):
             name="ck_consumption_reservation_settled_usd",
         ),
         CK("state IN ('reserved','settled','released')", name="ck_consumption_reservation_state"),
+        CK(
+            "request_id IS NULL OR length(request_id) > 0",
+            name="ck_consumption_reservation_request_id",
+        ),
         ForeignKeyConstraint(
             ["incident_id"],
             [IncidentIdReference.c.incident_id],
@@ -402,6 +406,11 @@ class ConsumptionReservationRow(Base):
             "ix_consumption_reservations_period_workspace",
             "period_start",
             postgresql_where=sa.text("incident_id IS NULL"),
+        ),
+        sa.Index(
+            "ix_consumption_reservations_request_id",
+            "request_id",
+            postgresql_where=sa.text("request_id IS NOT NULL"),
         ),
     )
     reservation_id = mapped_column(String(64), primary_key=True)
@@ -414,6 +423,7 @@ class ConsumptionReservationRow(Base):
     usd_exposure = mapped_column(Numeric(56, 36), nullable=True)
     settled_tokens = mapped_column(BigInteger, nullable=True)
     settled_usd_cost = mapped_column(Numeric(56, 36), nullable=True)
+    request_id = mapped_column(String(64), nullable=True)
     state = required(String(16))
     created_at = required(DateTime(timezone=True))
 
