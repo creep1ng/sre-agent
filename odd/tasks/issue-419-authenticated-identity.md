@@ -4,7 +4,7 @@
 Expose safe current-principal lookup and make review commands satisfy run-command:1.0.0 without trusting client identity. The original base lacked command/UI dependencies; local dependency-first completion was explicitly selected.
 
 ## Scope / authorization / constraints
-Local dependency integration and #419 implementation authorized; current gh session authorized for dependency reads/code retrieval only. No push, PR creation, remote merge or issue closure. Live Project #8 midnight.agent: #419/#330 Todo on 2026-10-06.
+Local dependency integration and #419 implementation authorized; current gh session now authorized to publish #419, request/wait for Codex review and merge #419 subject to repository gates. No permission inferred to merge dependency PRs or waive size/evidence/human-review gates. Live Project #8 midnight.agent: #419/#330 Todo on 2026-10-06.
 Route: delegated direct. Keep the required actor_reference contract; the #330 handler checks authenticated identity and server-resolved authority. Whoami returns principal_id only, with no admin.read, arbitrary lookup or identity cache. Imported dependency commits remain separate; the own delivery unit is under 400 additions+deletions. English artifacts and real sanitized evidence only; no new post-code unit tests.
 TDD: ON, global gentle-ai state strict_tdd=true; exact runners: isolated PostgreSQL/cached checks image pytest, then original Compose python-checks recipe and containerized Playwright. RED before own source, GREEN/refactor observed. RDD: disabled/unmanaged (global).
 
@@ -25,5 +25,7 @@ Existing bearer lifecycle rejects missing/malformed/unknown/revoked/expired/inac
 - Final independent full suite:1575 passed,1 skipped in283.00s; skip is opt-in live OpenRouter smoke. Exact Compose reproduction:96 passed. Repository-wide Ruff lint/format, offline uv lock, run API validator, five import contracts, mypy13 source files, database isolation guard, shellcheck and Alembic check all passed. git diff --check passed.
 - First API networkless build lacked uv download; normal locked-dependency build passed. First live replay raced Uvicorn startup (502); ready replay passed. No unresolved local failure. Hosted CI, live OpenRouter, human acceptance and remote integration not performed.
 
-## Next step
-Local implementation/evidence verified. Publish/review only after explicit authorization and dependency PR integration or a properly scoped dependent delivery; never submit the entire imported dependency chain as a single oversized acceptance PR. Clean only owned temporary verification resources; leave other worktrees/data untouched.
+## Publication progress / next step
+- [ ] ID419-4: Publish bounded dependent draft PR, attach real evidence, request Codex review and wait for its candidate-bound result.
+- [ ] ID419-5: Integrate to main only after dependency PR integration, refreshed candidate/base/evidence, passing checks and human acceptance.
+2026-10-06: user authorized publication/Codex review/merge of #419. Main remains fe6fca0; dependencies #458/#416/#410/#413 remain open (#416 CHANGES_REQUESTED). Entire chain to main is1468 lines; own candidate320. Publish supporting codex/issue-419-dependencies base (683d1ac) and own head as dependent draft, not an acceptance of imported dependencies. Do not merge into that supporting branch as a substitute for main integration. Existing local verification resources already cleaned.
