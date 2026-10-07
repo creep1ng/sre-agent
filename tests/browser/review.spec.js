@@ -136,7 +136,7 @@ test("rejects and requests changes with contractual bodies", async ({ page }) =>
   const posted = await mockCommands(page, async () => ({ status: 202, json: acceptedPayload() }));
   await decide(page, "reject_mitigation");
 
-  expect(posted).toHaveLength(1);
+  await expect.poll(() => posted.length).toBe(1);
   expect(posted[0].body).toMatchObject({
     command: "reject_mitigation",
     actor_reference: { reference_version: "1.0.0", principal_id: "demo-human" },
@@ -153,7 +153,7 @@ test("uses the currently authenticated identity after changing credentials", asy
   await expect(page.locator("#actions-list button")).toHaveCount(3);
   await decide(page, "approve_mitigation");
 
-  expect(posted).toHaveLength(1);
+  await expect.poll(() => posted.length).toBe(1);
   expect(posted[0].body.actor_reference.principal_id).toBe("other-human");
 });
 
@@ -176,6 +176,40 @@ test("does not submit an identity lookup made stale by clearing the credential",
   await expect(page.locator("#review")).toHaveAttribute("data-state", "auth");
 });
 
+test("keeps one submitted action and its idempotency key stable during identity lookup", async ({ page }) => {
+  await openReview(page);
+  let release = () => {};
+  const gate = new Promise((resolve) => { release = resolve; });
+  let lookups = 0;
+  await page.unroute("**/api/v1/whoami");
+  await page.route("**/api/v1/whoami", async (route) => {
+    lookups += 1;
+    await gate;
+    await route.fulfill({ json: { principal_id: "demo-human" } });
+  });
+  const posted = await mockCommands(page, async () => ({ status: 202, json: acceptedPayload() }));
+  await page.locator('#actions-list button[data-command="approve_mitigation"]').click();
+  await page.locator("#decision-comment").fill("Original approval reason.");
+  const submittedKey = await page.locator("#decision-key").textContent();
+  await page.locator("#decision-submit").click();
+  await expect.poll(() => lookups).toBe(1);
+
+  await expect(page.locator('#actions-list button[data-command="reject_mitigation"]')).toBeDisabled();
+  await expect(page.locator("#decision-comment")).toBeDisabled();
+  await expect(page.locator("#decision-submit")).toBeDisabled();
+  release();
+  await expect.poll(() => posted.length).toBe(1);
+  await expect(page.locator("#receipt-line")).toContainText("approve_mitigation");
+
+  expect(lookups).toBe(1);
+  expect(posted).toHaveLength(1);
+  expect(posted[0].headers["idempotency-key"]).toBe(submittedKey);
+  expect(posted[0].body).toMatchObject({
+    command: "approve_mitigation",
+    comment: "Original approval reason.",
+  });
+});
+
 test("sends a single request while a submit is in flight", async ({ page }) => {
   await openReview(page);
   let release = () => {};
@@ -189,7 +223,7 @@ test("sends a single request while a submit is in flight", async ({ page }) => {
   await page.locator('#actions-list button[data-command="approve_mitigation"]').click();
   await page.locator("#decision-submit").click();
   await expect(page.locator("#decision-submit")).toBeDisabled();
-  expect(posted).toHaveLength(1);
+  await expect.poll(() => posted.length).toBe(1);
   release();
   await expect(page.locator("#receipt-line")).toContainText("approve_mitigation");
   expect(posted).toHaveLength(1);

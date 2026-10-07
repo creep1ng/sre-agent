@@ -17,7 +17,7 @@ const REVIEW_ACTIONS = Object.freeze({
   }),
 });
 
-const state = { incidentId: null, runId: null, pending: null, idempotencyKey: null, generation: 0, draftComments: {} };
+const state = { incidentId: null, runId: null, pending: null, idempotencyKey: null, generation: 0, submitting: false, draftComments: {} };
 
 const nodes = {};
 const credentialStore = createMemoryCredentialStore();
@@ -102,7 +102,17 @@ function renderActions(actions) {
   nodes["actions-section"].hidden = false;
 }
 
+function setSubmitting(submitting) {
+  state.submitting = submitting;
+  nodes["decision-submit"].disabled = submitting;
+  nodes["decision-comment"].disabled = submitting;
+  nodes["actions-list"].querySelectorAll("button").forEach((button) => {
+    button.disabled = submitting;
+  });
+}
+
 function openDecision(action) {
+  if (state.submitting) return;
   if (state.pending) state.draftComments[state.pending.command] = nodes["decision-comment"].value;
   state.pending = action;
   state.idempotencyKey = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-review`;
@@ -134,6 +144,7 @@ function commandPayload(action, principalId) {
 
 async function loadAll() {
   const generation = (state.generation += 1);
+  setSubmitting(false);
   hideAll();
   nodes["loading-state"].hidden = false;
   nodes["review"].dataset.state = "loading";
@@ -161,10 +172,10 @@ async function loadAll() {
 async function submitDecision(event) {
   event.preventDefault();
   const action = state.pending;
-  if (!action || nodes["decision-submit"].disabled) return;
+  if (!action || state.submitting) return;
   const generation = state.generation;
   state.draftComments[action.command] = nodes["decision-comment"].value;
-  nodes["decision-submit"].disabled = true;
+  setSubmitting(true);
   try {
     const identity = await client.getWhoAmI();
     if (generation !== state.generation) return;
@@ -207,6 +218,7 @@ function forgetCredential() {
   state.pending = null;
   state.draftComments = {};
   state.idempotencyKey = null;
+  setSubmitting(false);
   credentialStore.clear();
   hideAll();
   nodes["credential-section"].hidden = false;

@@ -29,3 +29,10 @@ Existing bearer lifecycle rejects missing/malformed/unknown/revoked/expired/inac
 - [ ] ID419-4: Publish bounded dependent draft PR, attach real evidence, request Codex review and wait for its candidate-bound result.
 - [ ] ID419-5: Integrate to main only after dependency PR integration, refreshed candidate/base/evidence, passing checks and human acceptance.
 2026-10-06: user authorized publication/Codex review/merge of #419. Main remains fe6fca0; dependencies #458/#416/#410/#413 remain open (#416 CHANGES_REQUESTED). Entire chain to main is1468 lines; own candidate320. Publish supporting codex/issue-419-dependencies base (683d1ac) and own head as dependent draft, not an acceptance of imported dependencies. Do not merge into that supporting branch as a substitute for main integration. Existing local verification resources already cleaned.
+
+- [x] ID419-6: Correct existing browser concurrency test synchronization exposed by hosted CI, then repeat browser checks. CI observed disabled submit before whoami completed; the test asserted the command array before the request arrived. Keep production behavior and test intent unchanged.
+Published draft PR #488 (322 lines); Codex acknowledged review with eyes. Hosted static-web failed the existing in-flight test (0 requests at premature assertion); governance reports Policy incomplete. Other jobs pending.
+
+- [ ] ID419-7: Reproduce Codex P2 action-switch race during pending whoami with browser test first; fix bounded submission state, verify RED/GREEN and request review on refreshed candidate. Review https://github.com/creep1ng/sre-agent/pull/488#discussion_r4201800448 bound to2e5284c.
+
+ID419-7 implementation verified: genuine browser RED (two commands; enabled action during pending identity), GREEN12 passed; parent independently56 passed/59 skipped across offline static journeys, explicitly excluding two showcase cases requiring public assets. Submission action/comment/key now remain stable; review.js SHA2564ed113aceceafe65897b860007c6b790e1de065da3159556a2be1de9117cde01. Candidate re-review pending; original packaged PNG is historical, not refreshed web proof.
