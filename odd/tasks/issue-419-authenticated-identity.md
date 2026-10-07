@@ -1,0 +1,29 @@
+# Issue 419 — authenticated identity
+
+## Objective / problem / why
+Expose safe current-principal lookup and make review commands satisfy run-command:1.0.0 without trusting client identity. The original base lacked command/UI dependencies; local dependency-first completion was explicitly selected.
+
+## Scope / authorization / constraints
+Local dependency integration and #419 implementation authorized; current gh session authorized for dependency reads/code retrieval only. No push, PR creation, remote merge or issue closure. Live Project #8 midnight.agent: #419/#330 Todo on 2026-10-06.
+Route: delegated direct. Keep the required actor_reference contract; the #330 handler checks authenticated identity and server-resolved authority. Whoami returns principal_id only, with no admin.read, arbitrary lookup or identity cache. Imported dependency commits remain separate; the own delivery unit is under 400 additions+deletions. English artifacts and real sanitized evidence only; no new post-code unit tests.
+TDD: ON, global gentle-ai state strict_tdd=true; exact runners: isolated PostgreSQL/cached checks image pytest, then original Compose python-checks recipe and containerized Playwright. RED before own source, GREEN/refactor observed. RDD: disabled/unmanaged (global).
+
+## Acceptance / observed outcomes
+Existing bearer lifecycle rejects missing/malformed/unknown/revoked/expired/inactive with generic 401. Original packaged application exposes typed, documented GET /v1/whoami with principal_id only and no-store. Browser resolves its own principal afresh for each command and invalidates outstanding UI work after credential clear/change. Real commands satisfy the published schema; mismatched principal is denied before any decision.
+
+## Tasks
+- [x] ID419-1: Import exact PR #458/#416 and provisioning #410/#413 locally; reconcile duplicate provisioned grants in existing fixtures and verify isolated dependency integration.
+- [x] ID419-2: Test-first whoami acceptance for two principals/lifecycle/no leakage; implement shared-auth minimal endpoint and documented response; verify actual packaged mounting.
+- [x] ID419-3: Test-first browser identity/command alignment; verify schema-valid command, mismatch rejection, credential change/clear, real sanitized receipt and applicable checks.
+
+## Verification / checkpoints
+- Original base: fe6fca024fec4f89f7538dc5dc03159a99f12a2a. Prepared dependency base: 683d1acc97adb3392e7b26e39b99c9c558a5c0bf. PR458 source5339f976; PR416 source7894a68c/738c86dd; PR410 source254f4254/30dc2b7a; PR413 sourced9c65537. PR410 test patch reconciled by three-way apply preserving existing cleanup.
+- Baseline before grants: Python57/browser9 pass. New provisioning exposed duplicate manual run.command/run.approve and run.start fixture grants; removed only redundant fixture inserts. Obsolete static JS principal_id ban removed while keeping no editable identity in HTML.
+- Genuine RED: endpoint9 failed/19 existing passed, browser4 failed/7 passed. Initial invalid expiry fixture was corrected and not counted as feature RED. Writer relevant GREEN78; independent browser GREEN11.
+- Real original-Dockerfile API/web replay: whoami200, approve202/current_state verifying, mismatched claim403. SQL: accepted incident one decision; mismatch remained mitigating/zero decisions. PNG inspected and responses retained at docs/evidence/issue-419; packaged source hashes match current behavior source.
+- First full suite1562pass/1skip/2fail/11errors: stale fixture/UI assumptions plus migration DROP ROLE blocked by demo DB on same cluster. PostgreSQL roles are cluster-global: preserved replay, removed only own resources and recreated checks-only cluster; no migrations/runtime changes to mask it.
+- Final independent full suite:1575 passed,1 skipped in283.00s; skip is opt-in live OpenRouter smoke. Exact Compose reproduction:96 passed. Repository-wide Ruff lint/format, offline uv lock, run API validator, five import contracts, mypy13 source files, database isolation guard, shellcheck and Alembic check all passed. git diff --check passed.
+- First API networkless build lacked uv download; normal locked-dependency build passed. First live replay raced Uvicorn startup (502); ready replay passed. No unresolved local failure. Hosted CI, live OpenRouter, human acceptance and remote integration not performed.
+
+## Next step
+Local implementation/evidence verified. Publish/review only after explicit authorization and dependency PR integration or a properly scoped dependent delivery; never submit the entire imported dependency chain as a single oversized acceptance PR. Clean only owned temporary verification resources; leave other worktrees/data untouched.

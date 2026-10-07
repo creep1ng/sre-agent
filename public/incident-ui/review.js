@@ -114,13 +114,14 @@ function openDecision(action) {
   nodes["decision-section"].hidden = false;
 }
 
-// Cuerpo contractual exacto salvo actor_reference, que el servidor deriva de
-// la credencial (el contrato lo exige pero la UI no fabrica identidades).
-function commandPayload(action) {
+// The identity is freshly resolved from this credential for each command; it
+// is never persisted in UI state or browser storage.
+function commandPayload(action, principalId) {
   const comment = nodes["decision-comment"].value.trim();
   return {
     command: action.command,
     actor: "human",
+    actor_reference: { reference_version: "1.0.0", principal_id: principalId },
     turn_id: null,
     disposition: null,
     comment: comment ? comment.slice(0, 2000) : null,
@@ -161,21 +162,26 @@ async function submitDecision(event) {
   event.preventDefault();
   const action = state.pending;
   if (!action || nodes["decision-submit"].disabled) return;
+  const generation = state.generation;
   state.draftComments[action.command] = nodes["decision-comment"].value;
   nodes["decision-submit"].disabled = true;
   try {
+    const identity = await client.getWhoAmI();
+    if (generation !== state.generation) return;
     const response = await client.sendRunCommand(
       state.incidentId,
       state.runId,
-      commandPayload(action),
+      commandPayload(action, identity.principal_id),
       state.idempotencyKey,
     );
+    if (generation !== state.generation) return;
     nodes["receipt-line"].textContent =
       `Decisión ${action.command} registrada por el backend (transición ${action.transition}, ` +
       `resultado ${action.outcome}). Estado del run: ${response.current_state ?? "—"}.`;
     nodes["decision-section"].hidden = true;
     nodes["receipt-section"].hidden = false;
   } catch (error) {
+    if (generation !== state.generation) return;
     if (error instanceof ApiClientError) showError(showKind(error));
     else showError("503");
   }
