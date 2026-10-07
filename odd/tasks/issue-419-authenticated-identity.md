@@ -4,7 +4,7 @@
 Expose safe current-principal lookup and make review commands satisfy run-command:1.0.0 without trusting client identity. The original base lacked command/UI dependencies; local dependency-first completion was explicitly selected.
 
 ## Scope / authorization / constraints
-Local dependency integration and #419 implementation authorized; current gh session now authorized to publish #419, request/wait for Codex review and merge #419 subject to repository gates. No permission inferred to merge dependency PRs or waive size/evidence/human-review gates. Live Project #8 midnight.agent: #419/#330 Todo on 2026-10-06.
+Local dependency integration and #419 implementation authorized; current gh session now authorized to publish #419, request/wait for Codex review and merge #419 subject to repository gates. On 2026-10-06 the user explicitly authorized resolving/integrating #458/#416/#410/#413 with the current gh session in creep1ng/sre-agent. No waiver of size/evidence/human-review gates. Live Project #8 midnight.agent: #419/#330 Todo on 2026-10-06.
 Route: delegated direct. Keep the required actor_reference contract; the #330 handler checks authenticated identity and server-resolved authority. Whoami returns principal_id only, with no admin.read, arbitrary lookup or identity cache. Imported dependency commits remain separate; the own delivery unit is under 400 additions+deletions. English artifacts and real sanitized evidence only; no new post-code unit tests.
 TDD: ON, global gentle-ai state strict_tdd=true; exact runners: isolated PostgreSQL/cached checks image pytest, then original Compose python-checks recipe and containerized Playwright. RED before own source, GREEN/refactor observed. RDD: disabled/unmanaged (global).
 
@@ -26,7 +26,7 @@ Existing bearer lifecycle rejects missing/malformed/unknown/revoked/expired/inac
 - First API networkless build lacked uv download; normal locked-dependency build passed. First live replay raced Uvicorn startup (502); ready replay passed. No unresolved local failure. Hosted CI, live OpenRouter, human acceptance and remote integration not performed.
 
 ## Publication progress / next step
-- [ ] ID419-4: Publish bounded dependent draft PR, attach real evidence, request Codex review and wait for its candidate-bound result.
+- [x] ID419-4: Publish bounded dependent draft PR, attach real evidence, request Codex review and wait for its candidate-bound result.
 - [ ] ID419-5: Integrate to main only after dependency PR integration, refreshed candidate/base/evidence, passing checks and human acceptance.
 2026-10-06: user authorized publication/Codex review/merge of #419. Main remains fe6fca0; dependencies #458/#416/#410/#413 remain open (#416 CHANGES_REQUESTED). Entire chain to main is1468 lines; own candidate320. Publish supporting codex/issue-419-dependencies base (683d1ac) and own head as dependent draft, not an acceptance of imported dependencies. Do not merge into that supporting branch as a substitute for main integration. Existing local verification resources already cleaned.
 
@@ -40,3 +40,13 @@ ID419-7 implementation verified: genuine browser RED (two commands; enabled acti
 - [x] ID419-8: Test-first fix Codex P2 refresh releasing pending command lock (review81796a1, discussion_r4201862877); preserve credential invalidation and usable refresh after settlement. Verify refreshed candidate and obey400linePR limit without cosmetic reductions.
 
 Second Codex review completed on81796a1; ID419-8 RED confirmed enabled Refresh while POST pending. GREEN12 review journeys; parent independent12passed15.9s. Current review.js SHA256e2aae809388567c9813209903c581459e06541974542c29137d49bdccb00111a. Split refresh correction atop81796a1 into codex/issue-419-refresh-lock; no main/dependency merge. Child publication/review and all main acceptance gates remain pending. Hosted81796a1 static-web passed; unit/contracts pending.
+
+Publication/review observed: draftPR48881796a1 (388lines) and draftPR489fa4c0d4 (44lines) attached. Codex completed both parent reviews with P2 findings corrected; child review completed2026-10-07T00:50:10Z without major issues (comment6028420180). Currentsource exactDockerfile reproduction12passed27.1s; hostedstatic-web bothpassed, parentunitpassed, parentcontracts/childunit+contracts stillpending; governancefailswhile drafts. Live dependencies458/416/410/413 stillOPEN,416CHANGES_REQUESTED, mainfe6fca0. Fresh packagedreplay and humanacceptancepending; no mergeattempt/gatewaiver. This final local tracking update not yet committed/pushed; do not stale reviewer binding tofa4c0d4.
+
+## Authorized dependency integration continuation
+- [ ] ID419-9: Audit live Projects/heads/reviews/evidence for #458/#416/#410/#413; resolve confirmed findings test-first and integrate in dependency order only after their acceptance gates.
+- [x] ID419-10: Refresh actual packaged UI/HTTP/SQL proof for the latest identity/submission behavior and publish source-bound evidence without credentials.
+- [ ] ID419-11: Restack/retarget #488/#489 after accepted dependencies, repeat current-candidate checks/Codex review as applicable, obtain independent human acceptance, then merge to main and verify commit identity.
+2026-10-06 continuation: main stillfe6fca0. All functional hosted CI checks on #48881796a1 and #489fa4c0d4 now SUCCESS, including contracts, Compose smoke, production browser and quality gate; governance fails drafts. Previous pending CI statements are historical. TDD global ON/RDD off rechecked; exact runners unchanged. Next: narrow read-only dependency audit and current packaged proof.
+
+ID419-10 observed: current packaged replay onfa4c0d4 source produced200/202/403 and valid SQLverifying1/mitigating0; current PNG visually inspected and credential-free. OriginalAPIimage04a5880 reused with matching behavior; rebuiltweb92248a7 contains exactsourcee2aae809. Initial SQL field guesses failed; safe repeated seed/replay and inspected schema yielded actual linked SQL. Internal owned explicit subnet used after allocator exhaustion; owncontainers/network/credentialfile cleaned. Artifact publication next.

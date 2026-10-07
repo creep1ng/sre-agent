@@ -1,0 +1,6 @@
+      incident_id      | current_state | decisions 
+-----------------------+---------------+-----------
+ inc-issue419-browser  | verifying     |         1
+ inc-issue419-mismatch | mitigating    |         0
+(2 rows)
+
