@@ -1,0 +1,70 @@
+{
+  "schema": "sre-agent.issue45.ca6-ca7-live-evidence/v1",
+  "instance_id": "i-0b0ae459347701439",
+  "observed_at_utc_date": "2026-10-13",
+  "counter_witnesses": [
+    {
+      "ssm_command_id": "7ec4a8c1-9b16-4c15-85b5-4f474c5a1d87",
+      "transport": "controlled_counting_http_upstream",
+      "stdout": "HTTP_POST_ATTEMPT=1 path_ok=True",
+      "attempts": 1
+    },
+    {
+      "ssm_command_id": "a4e9fd71-3196-4041-a7f8-70f11158bd8f",
+      "transport": "counting_reverse_proxy_to_real_paused_mcp",
+      "stdout": "HTTP_POST_ATTEMPT=1 path_ok=True; REAL_MCP_TCP_CONNECT=ok",
+      "attempts": 1
+    }
+  ],
+  "reports": {
+    "attempt-counter-gateway": {
+      "elapsed_seconds": 30.27,
+      "error_code": "upstream_timeout",
+      "http_status": 504,
+      "normalized_keys": ["error", "request_id", "retryable"],
+      "raw_body_fields_present": false,
+      "request_id": "2262bc04-a9db-4f6e-a573-d16b6082b595",
+      "secret_present": false,
+      "transport": "controlled_counting_http_upstream"
+    },
+    "real-counter-gateway": {
+      "elapsed_seconds": 31.04,
+      "error_code": "upstream_timeout",
+      "http_status": 504,
+      "normalized_keys": ["error", "request_id", "retryable"],
+      "raw_body_fields_present": false,
+      "request_id": "4e629596-ab59-4294-ba35-a16537e6d224",
+      "secret_present": false,
+      "transport": "counting_reverse_proxy_to_real_paused_mcp"
+    },
+    "populated-public-snapshot": {
+      "has_populated_incident": true,
+      "has_populated_run": true,
+      "incident_id": "inc-issue45-marker",
+      "incident_state": "triage",
+      "marker_in_public_snapshot": false,
+      "public_keys": ["created_at", "event_sequence", "incident", "incident_id", "run", "run_id", "snapshot_id", "version"],
+      "schema": "sre-agent.issue45.populated-public-snapshot/v1",
+      "snapshot_id": "snap_61ef2e7885e85e36",
+      "snapshot_version": 1,
+      "status": 200
+    },
+    "final-marker-surfaces": {
+      "audit_marker_present": false,
+      "evidence_files_scanned": 25,
+      "evidence_marker_files": 0,
+      "log_marker_present": {
+        "frontend-proxy": false,
+        "grafana": false,
+        "grafana-mcp": false,
+        "issue45-gateway-api-1": false
+      },
+      "public": {
+        "/detail": {"bytes": 551, "marker_present": false, "status": 200},
+        "/snapshot": {"bytes": 880, "marker_present": false, "status": 200},
+        "/timeline": {"bytes": 301, "marker_present": false, "status": 200}
+      },
+      "schema": "sre-agent.issue45.final-marker-surfaces/v1"
+    }
+  }
+}

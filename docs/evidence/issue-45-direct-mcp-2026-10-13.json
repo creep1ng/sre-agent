@@ -1,0 +1,50 @@
+{
+  "schema": "sre-agent.issue45.direct-mcp-live-evidence/v1",
+  "instance_id": "i-0b0ae459347701439",
+  "transport": "unmodified_api_to_mcp_bridge",
+  "helper_status": "running",
+  "failed_capture_control": {
+    "ssm_command_id": "d57c23fc-2a01-42ba-82f3-a0124e456d72",
+    "gateway_status": 200,
+    "bridge_device_http_post_attempts": 0,
+    "conclusion": "capture_blind_not_zero_upstream"
+  },
+  "successful_capture": {
+    "ssm_command_id": "0ff48485-5fed-413a-bd63-4ec75bda115e",
+    "source_ip": "172.19.0.3",
+    "destination_ip": "172.19.0.2",
+    "fresh_session_gateway": {"status": 200, "result_type": "vector", "result_count": 1},
+    "fresh_session_http_post_attempts": 3,
+    "fresh_session_filtered_tcp_packets": 24,
+    "warm_session_timeout_gateway": {
+      "status": 504,
+      "error_code": "upstream_timeout",
+      "request_id": "556cee7d-33bb-4ddc-8f8b-824c607406fa",
+      "elapsed_seconds": 30.81,
+      "normalized_keys": ["error", "request_id", "retryable"],
+      "secret_present": false,
+      "raw_body_fields_present": false
+    },
+    "warm_session_timeout_http_post_attempts": 1,
+    "warm_session_timeout_filtered_tcp_packets": 10,
+    "demo_verify_after_unpause": "pass"
+  },
+  "harness_reprobe": {
+    "ssm_command_id": "82abe9ea-4a8e-43af-b98a-f03a92dafed2",
+    "discovery_tools": ["query_elasticsearch", "query_prometheus"],
+    "metric": {"http_status": 200, "source": "webstore-metrics", "window": "instant@now", "result_count": 1},
+    "logs": {"http_status": 200, "source": "webstore-logs", "window": "now-5m..now", "result_count": 1},
+    "denied": {"http_status": 403, "request_id": "eb1409c8-d17a-4cd5-bd25-21a189bc4bf8", "upstream_delta": null},
+    "probe_exit": 2,
+    "probe_status": "pending",
+    "probe_pending_reason": "upstream_witness_pending_for_its_own_denied_request"
+  },
+  "final_state": {
+    "ssm_command_id": "6e2bd4d8-9a09-4070-8e8d-cb929fa3e220",
+    "api": "running healthy",
+    "mcp": "running",
+    "api_endpoint": "http://grafana-mcp:8000/mcp",
+    "temporary_counters": 0,
+    "published_mcp_ports": 0
+  }
+}

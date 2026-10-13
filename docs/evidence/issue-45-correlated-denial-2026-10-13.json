@@ -1,0 +1,65 @@
+{
+  "schema": "sre-agent.mcp45-correlated-denial-evidence/v1",
+  "environment": {
+    "instance_id": "i-0b0ae459347701439",
+    "region": "us-east-1",
+    "ssm_command_id": "8cc6baf1-e20f-462e-acff-965e9f957bbb",
+    "script": "docs/evidence/issue-45-correlated-denial-2026-10-13.sh",
+    "script_sha256": "60bc47e89e47e5d88241a1130fa1a580468abc6a3df6730030900d5044b05f92"
+  },
+  "observed": {
+    "probe_exit": 2,
+    "counter_source": "grafana-mcp-netns-rx-bytes",
+    "initial_rx_bytes": 95402,
+    "before_denied_rx_bytes": 101124,
+    "after_denied_rx_bytes": 101124,
+    "positive_control_rx_delta": 5722,
+    "denied_rx_delta": 0,
+    "reconcile_exit": 0,
+    "audit": "mcp.invoke:authorization:denied:403"
+  },
+  "witness": {
+    "kind": "upstream-counter",
+    "source": "grafana-mcp-netns-rx-bytes",
+    "request_id": "268a0e1d-a445-4dbd-80fb-f652b7355889",
+    "before": 101124,
+    "after": 101124
+  },
+  "final_report": {
+    "schema": "sre-agent.mcp45-1-probe/v1",
+    "phase": "gateway-probe",
+    "status": "pass",
+    "failures": [],
+    "discovery": {
+      "server": "grafana-mcp",
+      "tools": ["query_elasticsearch", "query_prometheus"]
+    },
+    "metric": {
+      "source": "webstore-metrics",
+      "window": "instant@now",
+      "http_status": 200,
+      "result_type": "vector",
+      "result_count": 1,
+      "warning_count": 0
+    },
+    "logs": {
+      "source": "webstore-logs",
+      "window": "now-5m..now",
+      "http_status": 200,
+      "result_count": 1,
+      "returned_count": 1,
+      "warning_count": 0
+    },
+    "denied": {
+      "http_status": 403,
+      "error_code": "resource_unavailable",
+      "request_id": "268a0e1d-a445-4dbd-80fb-f652b7355889",
+      "upstream_delta": 0
+    },
+    "witness": {
+      "kind": "upstream-counter",
+      "source": "grafana-mcp-netns-rx-bytes",
+      "request_id": "268a0e1d-a445-4dbd-80fb-f652b7355889"
+    }
+  }
+}

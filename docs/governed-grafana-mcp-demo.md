@@ -25,7 +25,8 @@ The overlay deliberately does not redefine or weaken that upstream image pin.
 
 ## Prerequisites
 
-- Docker and Docker Compose 2.24 or newer (the upstream overlay uses `!reset`).
+- Docker and Docker Compose 2.24.4 or newer (the demo uses `!reset` and this
+  gateway overlay uses `!override` to isolate the harness network).
 - A working local `.env` for this repository; pass it with `--env-file` rather
   than sourcing or printing it.
 - The pristine upstream demo checkout in `UPSTREAM_ROOT`. Its helper must be
@@ -55,6 +56,13 @@ The overlay fixes the upstream URL at `http://grafana-mcp:8000/mcp` and reads
 the generated token file through `env_file`. Do not start `api` with only
 `compose.yaml`: that bypasses the governed MCP bootstrap. Compose dependency
 ordering is part of the check, not a manual timing assumption.
+
+The overlay also moves the `harness` service off the ordinary `runtime` bridge
+onto the internal `mcp-consumer` network, which only the gateway API shares.
+Without that replacement, a harness can reach the demo's host-published
+Grafana proxy without the gateway. The host proxy itself remains available to
+an authorized operator, and Grafana anonymous Admin remains a documented
+bypass risk; this is not total Grafana isolation.
 
 ## Sanitized CA1–CA5 capture
 
