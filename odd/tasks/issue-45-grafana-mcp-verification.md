@@ -56,6 +56,12 @@ The integrated demo can query Grafana MCP directly, while the gateway has govern
 - `git diff --check` and structural review of network/credential boundaries
 - Real harness/container probes and two demo cycles, with unavailable checks stated explicitly
 
+## 2026-10-13 harness-boundary PR preparation
+
+- GitHub Project #8 still lists #45 as Todo, CA1–CA8 in scope. Current `main` already contains staged P3–P7 probe work; the older live candidate was preserved locally and must not overwrite its stricter guards.
+- Before boundary implementation, failure modes considered: the ordinary runtime bridge reaches the host-published Grafana proxy; a new internal network might also sever the authorized API; supplied name/IP targets might be stale; a published MCP port or host-proxy route might remain; or a provider token/proxy variable might be injected into the harness. The E2E probes the actual container network and limits its claim to inventoried routes, without hiding the host-side Grafana Admin/proxy bypass.
+- Exact `compose.mcp.yaml` overlay and `scripts/issue45_live_harness_boundary.sh` passed on the isolated EC2: gateway HTTP 200, MCP name and two IPs blocked, Grafana name/IP blocked, four host-proxy routes blocked, no MCP published port or forbidden harness variable. MCP `--disable-write` was present; the host still reached the Grafana datasource API with HTTP 200, retained as a CA5 risk. Local Compose runtime/config checks were unavailable because Docker address pools were exhausted and the private demo-state token file was absent; neither is claimed as a pass. The dated boundary report gives SSM IDs and file hashes. Final current-main runtime rebuild and human review remain open.
+
 ## Historical Recovery Progress (2026-09-24; not current proof)
 
 - Base fast-forwarded from `137b101` to integrated `origin/main` `3c7b4a3`, then rebased to `6eb5422` to obtain PR #376 instructions; untracked task/probe files were preserved.
