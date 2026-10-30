@@ -92,7 +92,16 @@ services:
   email: {ports: !reset []}
   flagd-ui: {ports: !reset []}
   frontend: {ports: !reset []}
-  grafana: {ports: !reset []}
+  # Midnight's alert rules and webhook contact point (#765), beside upstream's own provisioning.
+  # Grafana joins the gateway's network only to post its alerts to the API's intake.
+  grafana:
+    ports: !reset []
+    environment:
+      ALERT_INTAKE_URL: ${ALERT_INTAKE_URL:-http://api:8000/v1/alert-intake/grafana}
+      ALERT_INTAKE_GRAFANA_SECRET: ${ALERT_INTAKE_GRAFANA_SECRET:-}
+    volumes:
+      - ../demo/grafana/alerting/midnight.yaml:/etc/grafana/provisioning/alerting/midnight.yaml:ro
+    networks: [default, mcp-boundary]
   image-provider: {ports: !reset []}
   jaeger: {ports: !reset []}
   opensearch: {ports: !reset []}
