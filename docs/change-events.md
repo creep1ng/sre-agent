@@ -47,3 +47,15 @@ commit, ref, author and the idempotency key (`<repository>/actions/runs/<run id>
 from the run itself, so a resent step never duplicates the event while a re-run attempt records
 a new one. When Midnight does not record the event the step warns and the deploy stays green;
 set `fail-on-error: "true"` to fail it instead.
+
+## Rollbacks and the investigator
+
+The deploy-executor records each rollback it completes as `source: deploy-executor`,
+`kind: rollback`, keyed by its execution id, when `DEPLOY_EXECUTOR_CHANGES_API_KEY` holds a
+credential with `change.write` only (create an agent principal for it as above). Without that
+key it records nothing; a failed record is logged and never fails the rollback. The executor
+reaches the API over the internal `executor-call` network it already shares with it.
+
+An investigation whose identity holds `change.read` (`scripts/provision_demo.py` grants it to
+`incident-harness`) is offered the tool `list_recent_changes` with a `service` argument. It
+returns the service's last ten changes as evidence the hypothesis can cite.

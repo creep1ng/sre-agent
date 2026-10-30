@@ -332,6 +332,9 @@ services:
     environment:
       DOCKER_API_URL: http://docker-socket-proxy:2375
       DEPLOY_EXECUTOR_SIGNING_KEY: ${DEPLOY_EXECUTOR_SIGNING_KEY:-}
+      # Optional (#770): a credential with change.write only, so each rollback is a change event.
+      DEPLOY_EXECUTOR_CHANGES_URL: http://api:8000
+      DEPLOY_EXECUTOR_CHANGES_API_KEY: ${DEPLOY_EXECUTOR_CHANGES_API_KEY:-}
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
