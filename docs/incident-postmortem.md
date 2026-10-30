@@ -85,3 +85,10 @@ recall fails, the investigation continues without it.
 | Route | Action | Notes |
 | --- | --- | --- |
 | `GET /v1/incident-memory/changes` | `run.read_context` | Change log, newest first, up to 100 entries: `memory_id`, `operation` (`added`), `incident_id`, `source_record`, `postmortem_id`, `postmortem_version`, `close_event_id`, `service`, `signal`, `indexed_at`, `content`. |
+
+Measured cost (2026-10-30, `tests/test_incident_recall_e2e.py`, one memory, `openai/gpt-4o-mini`):
+the recall query takes about 5–7 ms at p50 against PostgreSQL in Compose. One memory adds about
+1,270 characters to each turn's input, which OpenRouter counted as 320 more input tokens (1,024
+instead of 704 on the first turn). At that model's price, this costs about USD 0.00005 per turn.
+The run's `recall.json` records these values each time; `RECALL_REAL_LLM=1` adds the
+provider's usage.

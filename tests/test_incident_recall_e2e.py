@@ -1,11 +1,14 @@
 """Issue #773 end to end: a closed incident is recalled, with its source, by the next one.
 
-Real FastAPI over HTTP and real PostgreSQL; the model and the Grafana MCP answer are scripted.
-The first incident is investigated and closed through the postmortem flow. Ways this can fail:
+Real FastAPI over HTTP and real PostgreSQL; the model and the Grafana MCP answer are scripted
+unless RECALL_REAL_LLM=1, which sends the investigations after the first to OpenRouter. The
+first incident is investigated and closed through the postmortem flow. Ways this can fail:
 1. The second investigation of the same service and signal does not receive the memory, or
    receives it without the postmortem it came from, so the citation links nowhere.
 2. The recorded hypothesis cites the memory, but the incident evidence does not keep the link.
 3. A service without history receives the memories of another service.
+4. A memory id that recall never returned can be cited.
+5. The extra latency and prompt size of recall go unmeasured.
 The run leaves `recall.json` in RECALL_ARTIFACT_DIR/issue-773 (default: the temp dir).
 """
 
@@ -13,6 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import statistics
+import time
 from typing import Any
 
 import httpx
@@ -34,11 +40,15 @@ from test_incident_investigator_http import (  # noqa: F401  (module fixture)
 from test_incident_memory_e2e import ARTIFACTS, CONTENT, _grant_context_read
 
 from sre_agent.application import create_application
+from sre_agent.gateway.openrouter import OpenRouterProvider
 from sre_agent.gateway.providers import ProviderRequest, ProviderResult
 from sre_agent.persistence.database import Database
 from sre_agent.persistence.incidents import PostgresIncidentUnitOfWork
+from sre_agent.persistence.memories import PostgresIncidentMemoryRepository
 from sre_agent.settings import Settings
 
+REAL = os.environ.get("RECALL_REAL_LLM") == "1"
+BOGUS = "ev_mem_0000000000000000"
 SIGNAL = "checkout.requests"
 SUMMARY = (
     "sre-checkout orders failing: 42% errors over the last 30s (threshold 10%). Evidence:"
@@ -167,15 +177,22 @@ def _state_of(prompt: str) -> dict[str, Any]:
 
 
 class RecallLLM:
-    """Evidence, a hypothesis citing it and each memory, then the mitigation a memory names."""
+    """Evidence, a hypothesis citing it and each memory, then the mitigation a memory names.
+    With a real provider, every incident after the first goes to it."""
 
-    def __init__(self) -> None:
+    def __init__(self, real: Any = None) -> None:
         self.requests: list[ProviderRequest] = []
+        self.results: list[tuple[str, ProviderResult]] = []
+        self.real = real
 
     async def create(self, request: ProviderRequest) -> ProviderResult:
         self.requests.append(request)
         state = _state_of(request.input)
         incident = state["incident"]
+        if self.real is not None and incident["incident_id"] != "inc-recall-first":
+            result = await self.real.create(request)
+            self.results.append((incident["incident_id"], result))
+            return result
         evidence = state["collected_evidence"] + incident["evidence"]
         memories = [item for item in evidence if item["source"] == "incident_memory"]
         observed = [item["evidence_id"] for item in evidence if item not in memories]
@@ -193,6 +210,8 @@ class RecallLLM:
             }
         elif not incident["hypotheses"]:
             cited = observed[:1] + [item["evidence_id"] for item in memories]
+            if incident["incident_id"] == "inc-recall-bogus" and "rejected" not in request.input:
+                cited.append(BOGUS)
             action = {
                 "action": "propose_hypothesis",
                 "statement": "Release 1.5.0 of the service answers HTTP 500 on orders.",
@@ -222,17 +241,39 @@ def _inputs(llm: RecallLLM, incident_id: str) -> list[str]:
     return [r.input for r in llm.requests if f'"incident_id": "{incident_id}"' in r.input]
 
 
+def _recall_latency_ms(rounds: int = 20) -> list[float]:
+    async def measure() -> list[float]:
+        database = Database(DATABASE_URL)
+        timings = []
+        for _ in range(rounds):
+            async with database.sessions() as session:
+                began = time.perf_counter()
+                await PostgresIncidentMemoryRepository(session).recall(
+                    "sre-checkout", SIGNAL, SUMMARY, "inc-recall-latency"
+                )
+                timings.append((time.perf_counter() - began) * 1000)
+        await database.dispose()
+        return timings
+
+    return asyncio.run(measure())
+
+
 def _cited(state: dict[str, Any]) -> list[str]:
     return [ref for hyp in state["hypotheses"] for ref in hyp["supporting_evidence"]]
 
 
 def test_a_closed_incident_is_recalled_with_its_source_by_the_same_service_only() -> None:
-    llm = RecallLLM()
+    real = None
+    if REAL:
+        client = httpx.AsyncClient(base_url="https://openrouter.ai", timeout=60)
+        real = OpenRouterProvider(client, api_key=os.environ["OPENROUTER_API_KEY"])
+    llm = RecallLLM(real)
     _grant_run_access()
     for incident_id, service in (
         ("inc-recall-first", "sre-checkout"),
         ("inc-recall-second", "sre-checkout"),
         ("inc-recall-other", "sre-payments"),
+        ("inc-recall-bogus", "sre-checkout"),
     ):
         add_incident(incident_id, service)
     port = _free_port()
@@ -244,7 +285,9 @@ def test_a_closed_incident_is_recalled_with_its_source_by_the_same_service_only(
         operator = Operator(client)
 
         # 1. The first incident is investigated without memory and closed through the postmortem.
+        began = time.perf_counter()
         first_run = operator.start("inc-recall-first", "investigate")
+        first_seconds = time.perf_counter() - began
         assert "incident_memory" not in json.dumps(incident_state("inc-recall-first")["evidence"])
         operator.close_with_postmortem("inc-recall-first", first_run)
         [change] = client.get("/v1/incident-memory/changes", headers=operator.auth).json()[
@@ -253,7 +296,9 @@ def test_a_closed_incident_is_recalled_with_its_source_by_the_same_service_only(
         memory_evidence = f"ev_{change['memory_id']}"
 
         # 2. Same service and signal: the memory reaches the investigator with its source record.
+        began = time.perf_counter()
         operator.start("inc-recall-second", "investigate")
+        second_seconds = time.perf_counter() - began
         second_input = _inputs(llm, "inc-recall-second")[0]
         recalled = [
             item
@@ -278,6 +323,17 @@ def test_a_closed_incident_is_recalled_with_its_source_by_the_same_service_only(
             for item in incident_state("inc-recall-other")["evidence"]
         )
 
+        # 4. A memory id recall never returned cannot be cited (scripted only: it forces one).
+        if not REAL:
+            operator.start("inc-recall-bogus", "investigate")
+            rejected = f"unknown references: {BOGUS}"
+            assert any(rejected in text for text in _inputs(llm, "inc-recall-bogus"))
+            bogus = incident_state("inc-recall-bogus")
+            assert BOGUS not in _cited(bogus) and memory_evidence in _cited(bogus)
+
+    # 5. What recall costs: the query, and the prompt it adds to every turn.
+    latency = _recall_latency_ms()
+    with_memory, no_memory = len(second_input), len(_inputs(llm, "inc-recall-other")[0])
     report = {
         "memory_change": change,
         "second_investigation": {
@@ -288,6 +344,26 @@ def test_a_closed_incident_is_recalled_with_its_source_by_the_same_service_only(
             "mitigation": mitigation,
         },
         "other_service_memories": 0,
+        "uncitable": None if REAL else {"rejected": BOGUS, "recorded": _cited(bogus)},
+        "mode": "openrouter" if REAL else "scripted",
+        "cost": {
+            "recall_query_ms": {
+                "p50": round(statistics.median(latency), 2),
+                "max": round(max(latency), 2),
+                "rounds": len(latency),
+            },
+            "first_turn_input_chars": {"with_memory": with_memory, "without_memory": no_memory},
+            "extra_tokens_per_turn_estimate": round((with_memory - no_memory) / 4),
+            "investigation_seconds": {
+                "first_without_memory": round(first_seconds, 3),
+                "second_with_memory": round(second_seconds, 3),
+            },
+            "provider_usage": [
+                {"incident_id": incident_id} | result.consumption.model_dump(mode="json")
+                for incident_id, result in llm.results
+                if result.consumption is not None
+            ],
+        },
     }
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     (ARTIFACTS / "recall.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
