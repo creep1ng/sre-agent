@@ -30,7 +30,8 @@ from sqlalchemy import text
 from sre_agent.persistence.database import Database
 from sre_agent.persistence.incidents import PostgresIncidentUnitOfWork
 
-API, FAKE = os.environ["API_URL"], os.environ["FAKE_OPENROUTER_URL"]
+# Without a fake (a live OpenRouter run) the checks that read its request log are skipped.
+API, FAKE = os.environ["API_URL"], os.environ.get("FAKE_OPENROUTER_URL") or None
 ADMIN, HUMAN, AGENT = (
     os.environ["ADMIN_HUMAN_API_KEY"],
     os.environ["DEMO_HUMAN_API_KEY"],
@@ -55,6 +56,8 @@ transcript: dict = {"incident_id": INCIDENT, "model": MODEL, "steps": [], "check
 
 
 def call(method: str, path: str, key: str, body: object = None, base: str = API):
+    if base is None:
+        return 0, []
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     if method in {"POST", "PUT"} and path != "/v1/responses":
         headers["Idempotency-Key"] = f"e2e-758-{STAMP}-{secrets.token_hex(8)}"
@@ -204,7 +207,8 @@ async def main() -> int:
         )
         _, after = call("GET", "/__log", "", base=FAKE)
         posts = [entry for entry in after[len(before) :] if entry["method"] == "POST"]
-        check("the refused call never reached the provider", not posts, posts)
+        if FAKE:
+            check("the refused call never reached the provider", not posts, posts)
 
         # 3. An incident limit and an incident that does not exist.
         set_limits(1_000_000_000, None)
@@ -230,11 +234,12 @@ async def main() -> int:
         _, log = call("GET", "/__log", "", base=FAKE)
         catalog_paths = sorted({entry["path"] for entry in log if "/models/" in entry["path"]})
         transcript["catalog_requests"] = catalog_paths
-        check(
-            "the catalog was queried with the routed model",
-            catalog_paths == [f"/api/v1/models/{MODEL}/endpoints"],
-            catalog_paths,
-        )
+        if FAKE:
+            check(
+                "the catalog was queried with the routed model",
+                catalog_paths == [f"/api/v1/models/{MODEL}/endpoints"],
+                catalog_paths,
+            )
     finally:
         set_limits(None, None)
         await database.dispose()

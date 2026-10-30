@@ -163,9 +163,7 @@ class ConsumptionAdmissionService:
                 # The caller names the incident; an unknown one cannot hold a reservation.
                 if "fk_consumption_reservation_incident" not in str(error.orig):
                     raise
-                return AdmissionResult(
-                    False, None, int(version), None, "resource_not_found", False
-                )
+                return AdmissionResult(False, None, int(version), None, "resource_not_found", False)
             return AdmissionResult(
                 True,
                 envelope.max_output_tokens,
