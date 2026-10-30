@@ -1,0 +1,3 @@
+harness probe of /v1/changes: 200
+source: change-events query: /v1/changes?service=sre-checkout
+summary: [{"kind": "ci", "status": "failed", "version": null, "commit_sha": "92e5b69f82dd91546829689eba85f6d998456229", "author": "octo-dev", "url": "https://github.com/creep1ng/sre-agent/actions/runs/17933397014762", "occurred_at": "2026-10-30T05:55:02Z"}, {"kind": "deploy", "status": "succeeded", "version": "demo/checkout:1.5.0", "commit_sha": "6abe5f24dc2f1437d496d2c7825a88d34e8356a3", "author": "octo-d

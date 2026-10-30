@@ -1,0 +1,93 @@
+[
+  {
+    "step": "rollback 1.0.0",
+    "at": "2026-10-30T05:54:11.313Z",
+    "status": 200,
+    "body": {
+      "execution_id": "exe_c11a052f13b18e6a",
+      "operation": "deployment.rollback",
+      "service": "probe",
+      "parameters": {
+        "to_tag": "1.0.0"
+      },
+      "outcome": "rolled_back",
+      "replayed": false,
+      "before": {
+        "container_id": "2a38968798348534526724e2ce35de8af9389fb74982846015a90bc0d41a964f",
+        "name": "t3-c6331abc-wt-1c99a8884131-probe-1",
+        "image": "demo/probe:1.1.0",
+        "state": "running",
+        "health": "healthy",
+        "started_at": "2026-10-30T05:52:31.416351031Z"
+      },
+      "after": {
+        "container_id": "4c595bccac269446ce5a40f98ec4991116c00827d61860ad152bdb247ac66134",
+        "name": "t3-c6331abc-wt-1c99a8884131-probe-1",
+        "image": "demo/probe:1.0.0",
+        "state": "running",
+        "health": "healthy",
+        "started_at": "2026-10-30T05:54:07.295164689Z"
+      },
+      "executed_at": "2026-10-30T05:53:56.018Z",
+      "duration_ms": 15138
+    }
+  },
+  {
+    "step": "probe history",
+    "at": "2026-10-30T05:54:11.441Z",
+    "body": {
+      "changes": [
+        {
+          "change_id": "chg_31853b98964d1edc",
+          "source": "deploy-executor",
+          "external_id": "exe_c11a052f13b18e6a",
+          "service": "probe",
+          "kind": "rollback",
+          "status": "succeeded",
+          "version": "demo/probe:1.0.0",
+          "commit_sha": null,
+          "ref": null,
+          "author": null,
+          "url": null,
+          "occurred_at": "2026-10-30T05:54:11Z",
+          "recorded_at": "2026-10-30T05:54:11Z",
+          "recorded_by": "deploy-executor"
+        }
+      ],
+      "request_id": "780d93d5-d83d-42c8-9fb9-87c86bce9eae"
+    }
+  },
+  {
+    "step": "rollback 1.1.0",
+    "at": "2026-10-30T05:54:26.798Z",
+    "status": 200,
+    "body": {
+      "execution_id": "exe_e0031f18999b5d2d",
+      "operation": "deployment.rollback",
+      "service": "probe",
+      "parameters": {
+        "to_tag": "1.1.0"
+      },
+      "outcome": "rolled_back",
+      "replayed": false,
+      "before": {
+        "container_id": "4c595bccac269446ce5a40f98ec4991116c00827d61860ad152bdb247ac66134",
+        "name": "t3-c6331abc-wt-1c99a8884131-probe-1",
+        "image": "demo/probe:1.0.0",
+        "state": "running",
+        "health": "healthy",
+        "started_at": "2026-10-30T05:54:07.295164689Z"
+      },
+      "after": {
+        "container_id": "28e4f8ed4503abb0969aa1d3cd3d8e4ebc27e5689025b72b155609d8fb99e495",
+        "name": "t3-c6331abc-wt-1c99a8884131-probe-1",
+        "image": "demo/probe:1.1.0",
+        "state": "running",
+        "health": "healthy",
+        "started_at": "2026-10-30T05:54:22.853942244Z"
+      },
+      "executed_at": "2026-10-30T05:54:11.449Z",
+      "duration_ms": 15201
+    }
+  }
+]

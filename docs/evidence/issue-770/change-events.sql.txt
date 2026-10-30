@@ -1,0 +1,19 @@
+     source      |   service    |   kind   |  status   |       version       | rows_per_key 
+-----------------+--------------+----------+-----------+---------------------+--------------
+ github-actions  | sre-checkout | deploy   | succeeded | demo/checkout:1.5.0 |            1
+ github-actions  | sre-checkout | ci       | failed    |                     |            1
+ github-actions  | sre-checkout | deploy   | succeeded | demo/checkout:1.5.0 |            1
+ github-actions  | sre-checkout | ci       | failed    |                     |            1
+ deploy-executor | probe        | rollback | succeeded | demo/probe:1.0.0    |            1
+ deploy-executor | probe        | rollback | succeeded | demo/probe:1.1.0    |            1
+ deploy-executor | probe        | rollback | succeeded | demo/probe:1.0.0    |            1
+ deploy-executor | probe        | rollback | succeeded | demo/probe:1.1.0    |            1
+ github-actions  | sre-checkout | deploy   | succeeded | demo/checkout:1.5.0 |            1
+ github-actions  | sre-checkout | ci       | failed    |                     |            1
+(10 rows)
+
+ incidents | runs | triage_decisions 
+-----------+------+------------------
+         0 |    0 |                0
+(1 row)
+

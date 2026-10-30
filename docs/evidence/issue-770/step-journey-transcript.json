@@ -1,0 +1,74 @@
+[
+  {
+    "step": "deploy",
+    "at": "2026-10-30T05:55:01.030Z",
+    "status": 201,
+    "change_id": "chg_1e770ddb8eeae540",
+    "created": true
+  },
+  {
+    "step": "deploy resent",
+    "at": "2026-10-30T05:55:01.472Z",
+    "status": 200,
+    "change_id": "chg_1e770ddb8eeae540",
+    "created": false
+  },
+  {
+    "step": "ci failed",
+    "at": "2026-10-30T05:55:02.214Z",
+    "status": 201,
+    "change_id": "chg_e96c20fff9df7ea7",
+    "created": true
+  },
+  {
+    "step": "integration reads",
+    "at": "2026-10-30T05:55:02.425Z",
+    "status": 403
+  },
+  {
+    "step": "reader writes",
+    "at": "2026-10-30T05:55:02.808Z",
+    "status": 403
+  },
+  {
+    "step": "history",
+    "at": "2026-10-30T05:55:02.921Z",
+    "body": {
+      "changes": [
+        {
+          "change_id": "chg_e96c20fff9df7ea7",
+          "source": "github-actions",
+          "external_id": "creep1ng/sre-agent/actions/runs/17933397014762/attempts/1",
+          "service": "sre-checkout",
+          "kind": "ci",
+          "status": "failed",
+          "version": null,
+          "commit_sha": "92e5b69f82dd91546829689eba85f6d998456229",
+          "ref": "main",
+          "author": "octo-dev",
+          "url": "https://github.com/creep1ng/sre-agent/actions/runs/17933397014762",
+          "occurred_at": "2026-10-30T05:55:02Z",
+          "recorded_at": "2026-10-30T05:55:02Z",
+          "recorded_by": "gha-checkout-ch1793339692"
+        },
+        {
+          "change_id": "chg_1e770ddb8eeae540",
+          "source": "github-actions",
+          "external_id": "creep1ng/sre-agent/actions/runs/17933397002701/attempts/1",
+          "service": "sre-checkout",
+          "kind": "deploy",
+          "status": "succeeded",
+          "version": "demo/checkout:1.5.0",
+          "commit_sha": "6abe5f24dc2f1437d496d2c7825a88d34e8356a3",
+          "ref": "main",
+          "author": "octo-dev",
+          "url": "https://github.com/creep1ng/sre-agent/actions/runs/17933397002701",
+          "occurred_at": "2026-10-30T05:55:00Z",
+          "recorded_at": "2026-10-30T05:55:00Z",
+          "recorded_by": "gha-checkout-ch1793339692"
+        }
+      ],
+      "request_id": "7e329074-41f3-4b41-8b09-ca5a919e0dc3"
+    }
+  }
+]
