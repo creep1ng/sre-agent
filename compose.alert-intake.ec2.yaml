@@ -1,0 +1,19 @@
+# The EC2 run of the alert-intake E2E (#765): add after compose.alert-intake.yaml. Grafana
+# evaluates the same provisioned rules against the store's Prometheus on the OTel Demo instance,
+# which `otel_ec2.py connect --remote-port 9090` forwards to the host loopback only, so Grafana
+# runs in the host network and posts to the runner's relay, published on loopback.
+services:
+  grafana:
+    network_mode: host
+    networks: !reset []
+    environment:
+      PROMETHEUS_URL: http://127.0.0.1:${OTEL_PROMETHEUS_LOCAL_PORT:?forward the demo Prometheus first}
+      ALERT_INTAKE_URL: http://127.0.0.1:${ALERT_INTAKE_RELAY_PORT:-18099}/v1/alert-intake/grafana
+      GF_SERVER_HTTP_ADDR: 127.0.0.1
+      GF_SERVER_HTTP_PORT: ${ALERT_INTAKE_GRAFANA_PORT:-18300}
+
+  alert-intake-e2e:
+    ports: ["127.0.0.1:${ALERT_INTAKE_RELAY_PORT:-18099}:8099"]
+    environment:
+      EC2_MODE: "1"
+      E2E_SERVICE: ${E2E_SERVICE:-payment}
