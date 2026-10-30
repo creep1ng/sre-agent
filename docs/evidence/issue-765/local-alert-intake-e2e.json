@@ -1,0 +1,79 @@
+{
+  "service": "sre-checkout",
+  "mode": "local-sre-checkout",
+  "before": {
+    "incidents": 2,
+    "episodes": 2,
+    "unauthenticated_audits": 2
+  },
+  "intake": {
+    "injected_at": "2026-10-30T06:14:47.776439+00:00",
+    "first_delivery_at": "2026-10-30T06:15:32.359314+00:00",
+    "investigation_dispatched_at": "2026-10-30T06:15:33.034202+00:00",
+    "injection_to_dispatch_seconds": 45.3,
+    "episode_id": "alt-sre-checkout-e372a5b44bf58fd3",
+    "incident_id": "inc-314413a6b02b291acdabba62c606b7e1",
+    "investigation_run_id": "run_c4c944ebeb87983c",
+    "inbox": {
+      "alert_id": "alt-sre-checkout-e372a5b44bf58fd3",
+      "service": "sre-checkout",
+      "triage_status": "declared",
+      "incident_id": "inc-314413a6b02b291acdabba62c606b7e1"
+    },
+    "pass": true
+  },
+  "replay": {
+    "status": 200,
+    "incidents_before": 3,
+    "incidents_after": 3,
+    "episodes_before": 3,
+    "episodes_after": 3,
+    "received_count_before": 1,
+    "received_count_after": 2,
+    "incident_after": "inc-314413a6b02b291acdabba62c606b7e1",
+    "pass": true
+  },
+  "unauthenticated": {
+    "status": 401,
+    "body": {
+      "error": {
+        "code": "authentication_failed"
+      },
+      "request_id": "20a2bbea-bc1c-4909-9efc-543a8ae93d00",
+      "retryable": false
+    },
+    "audit_events_401_before": 2,
+    "audit_events_401_after": 3,
+    "episodes_unchanged": true,
+    "incidents_unchanged": true,
+    "pass": true
+  },
+  "resolved": {
+    "episode_id": "alt-sre-checkout-e372a5b44bf58fd3",
+    "resolved_at": "2026-10-30T06:22:00+00:00",
+    "pass": true
+  },
+  "deliveries": [
+    {
+      "received_at": "2026-10-30T06:15:32.359314+00:00",
+      "status": 200,
+      "alerts": [
+        [
+          "sre-checkout",
+          "firing"
+        ]
+      ]
+    },
+    {
+      "received_at": "2026-10-30T06:22:32.350854+00:00",
+      "status": 200,
+      "alerts": [
+        [
+          "sre-checkout",
+          "resolved"
+        ]
+      ]
+    }
+  ],
+  "pass": true
+}
