@@ -21,6 +21,10 @@ class Settings:
     openrouter_management_key: str | None = field(default=None, repr=False)
     investigator_gateway: GatewaySettings | None = field(default=None, repr=False)
     investigator_output_language: OutputLanguage = "es"
+    # Grafana alert intake (#765): the contact point's secret, and the operator the integration
+    # declares incidents for.
+    alert_intake_secret: str | None = field(default=None, repr=False)
+    alert_intake_principal_id: str = "demo-human"
 
     @classmethod
     def from_environment(cls, environment: Mapping[str, str] = environ) -> "Settings":
@@ -67,4 +71,6 @@ class Settings:
             openrouter_management_key=environment.get("OPENROUTER_MANAGEMENT_API_KEY") or None,
             investigator_gateway=investigator_gateway,
             investigator_output_language=language,
+            alert_intake_secret=environment.get("ALERT_INTAKE_GRAFANA_SECRET") or None,
+            alert_intake_principal_id=environment.get("ALERT_INTAKE_PRINCIPAL_ID") or "demo-human",
         )
