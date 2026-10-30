@@ -21,6 +21,7 @@ class Settings:
     openrouter_management_key: str | None = field(default=None, repr=False)
     investigator_gateway: GatewaySettings | None = field(default=None, repr=False)
     investigator_output_language: OutputLanguage = "es"
+    openrouter_base_url: str = "https://openrouter.ai"
 
     @classmethod
     def from_environment(cls, environment: Mapping[str, str] = environ) -> "Settings":
@@ -34,6 +35,9 @@ class Settings:
             raise ValueError("OPENROUTER_TIMEOUT_SECONDS must be numeric") from None
         if not 0 < timeout <= 120:
             raise ValueError("OPENROUTER_TIMEOUT_SECONDS must be between 0 and 120")
+        base_url = environment.get("OPENROUTER_BASE_URL") or "https://openrouter.ai"
+        if not base_url.startswith(("https://", "http://")):
+            raise ValueError("OPENROUTER_BASE_URL must be an http(s) URL")
         mcp_token = (
             environment.get("GRAFANA_MCP_TOKEN")
             or environment.get("MCP_GRAFANA_SERVER_TOKEN")
@@ -67,4 +71,5 @@ class Settings:
             openrouter_management_key=environment.get("OPENROUTER_MANAGEMENT_API_KEY") or None,
             investigator_gateway=investigator_gateway,
             investigator_output_language=language,
+            openrouter_base_url=base_url,
         )
