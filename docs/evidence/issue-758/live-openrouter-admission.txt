@@ -1,0 +1,5 @@
+            reservation_id            |       model        | provider |  state  | usd_exposure | settled_tokens | settled_usd  | response_status | audited_usd  
+--------------------------------------+--------------------+----------+---------+--------------+----------------+--------------+-----------------+--------------
+ 06bc0656-1ea0-429d-9cbd-9e650fd55d25 | z-ai/glm-5.3-flash | relace   | settled | 0.0613023744 |           2773 | 0.0001733345 |             200 | 0.0001733345
+(1 row)
+

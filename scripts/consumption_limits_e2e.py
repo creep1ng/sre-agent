@@ -12,7 +12,8 @@ database and investigator, with OpenRouter replaced by scripts/fake_openrouter.p
 
 The incident is set up directly in the database (state `active`, one fixture evidence item);
 everything else goes through HTTP. The limits are cleared at the end. The transcript is written
-to $ARTIFACT_DIR/issue-758-e2e.json and the process exits 1 if any check fails.
+to $ARTIFACT_DIR/issue-758-e2e.json (checks summarized in issue-758-e2e.txt) and the process
+exits 1 if any check fails.
 """
 
 import asyncio
@@ -53,6 +54,7 @@ EVIDENCE = {
     "request_id": None,
 }
 transcript: dict = {"incident_id": INCIDENT, "model": MODEL, "steps": [], "checks": []}
+summary: list[str] = [f"Issue #758 consumption-limit E2E, incident {INCIDENT}, model {MODEL}"]
 
 
 def call(method: str, path: str, key: str, body: object = None, base: str = API):
@@ -74,7 +76,9 @@ def call(method: str, path: str, key: str, body: object = None, base: str = API)
 
 def check(name: str, ok: bool, observed: object) -> None:
     transcript["checks"].append({"check": name, "pass": bool(ok), "observed": observed})
-    print(f"{'PASS' if ok else 'FAIL'} {name}: {observed}")
+    line = f"{'PASS' if ok else 'FAIL'} {name}: {observed}"
+    summary.append(line if len(line) <= 400 else line[:397] + "...")
+    print(line)
 
 
 def set_limits(incident_tokens: int | None, monthly_usd: str | None) -> None:
@@ -248,6 +252,8 @@ async def main() -> int:
     transcript["result"] = "PASS" if passed else "FAIL"
     artifact = Path(os.environ.get("ARTIFACT_DIR", "/tmp")) / "issue-758-e2e.json"
     artifact.write_text(json.dumps(transcript, indent=2, default=str) + "\n")
+    summary.append(f"{transcript['result']}: {len(transcript['checks'])} checks")
+    artifact.with_suffix(".txt").write_text("\n".join(summary) + "\n")
     print(f"{transcript['result']}: {len(transcript['checks'])} checks; transcript {artifact}")
     return 0 if passed else 1
 

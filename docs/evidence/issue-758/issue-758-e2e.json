@@ -1,0 +1,249 @@
+{
+  "incident_id": "inc-e2e758-5e9289dd",
+  "model": "z-ai/glm-5.3-flash",
+  "steps": [
+    {
+      "request": "GET /v1/consumption-limits",
+      "status": 200
+    },
+    {
+      "request": "PUT /v1/consumption-limits",
+      "status": 200
+    },
+    {
+      "request": "POST /v1/incidents/inc-e2e758-5e9289dd/runs",
+      "status": 201
+    },
+    {
+      "request": "GET /v1/incidents/inc-e2e758-5e9289dd",
+      "status": 200
+    },
+    {
+      "request": "GET /__log",
+      "status": 200
+    },
+    {
+      "request": "GET /v1/consumption-limits",
+      "status": 200
+    },
+    {
+      "request": "PUT /v1/consumption-limits",
+      "status": 200
+    },
+    {
+      "request": "POST /v1/responses",
+      "status": 429
+    },
+    {
+      "request": "GET /__log",
+      "status": 200
+    },
+    {
+      "request": "GET /v1/consumption-limits",
+      "status": 200
+    },
+    {
+      "request": "PUT /v1/consumption-limits",
+      "status": 200
+    },
+    {
+      "request": "POST /v1/responses",
+      "status": 422
+    },
+    {
+      "request": "GET /__log",
+      "status": 200
+    },
+    {
+      "request": "GET /v1/consumption-limits",
+      "status": 200
+    },
+    {
+      "request": "PUT /v1/consumption-limits",
+      "status": 200
+    }
+  ],
+  "checks": [
+    {
+      "check": "limits set to tokens=None usd=100",
+      "pass": true,
+      "observed": {
+        "version": 5,
+        "incident_token_limit": null,
+        "monthly_usd_limit": "100",
+        "updated_at": "2026-10-30T05:54:40.454412+00:00"
+      }
+    },
+    {
+      "check": "investigation run accepted",
+      "pass": true,
+      "observed": 201
+    },
+    {
+      "check": "incident reached mitigating under a 100 USD limit",
+      "pass": true,
+      "observed": "mitigating"
+    },
+    {
+      "check": "every model call booked and settled its exact cost",
+      "pass": true,
+      "observed": [
+        {
+          "model": "z-ai/glm-5.3-flash",
+          "provider": "relace",
+          "state": "settled",
+          "usd_exposure": "0.061302374400000000000000000000000000",
+          "settled_tokens": 1002,
+          "settled_usd_cost": "0.000050778600000000000000000000000000"
+        },
+        {
+          "model": "z-ai/glm-5.3-flash",
+          "provider": "relace",
+          "state": "settled",
+          "usd_exposure": "0.061302374400000000000000000000000000",
+          "settled_tokens": 1085,
+          "settled_usd_cost": "0.000055495300000000000000000000000000"
+        }
+      ]
+    },
+    {
+      "check": "the consumption is audited for each call",
+      "pass": true,
+      "observed": [
+        {
+          "outcome": "success",
+          "response_status": 200,
+          "billed_usd": "0.0000507786"
+        },
+        {
+          "outcome": "success",
+          "response_status": 200,
+          "billed_usd": "0.0000554953"
+        }
+      ]
+    },
+    {
+      "check": "limits set to tokens=None usd=0",
+      "pass": true,
+      "observed": {
+        "version": 6,
+        "incident_token_limit": null,
+        "monthly_usd_limit": "0",
+        "updated_at": "2026-10-30T05:54:42.039826+00:00"
+      }
+    },
+    {
+      "check": "a call over the limit answers 429 consumption_limit_exceeded",
+      "pass": true,
+      "observed": {
+        "status": 429,
+        "body": {
+          "error": {
+            "code": "consumption_limit_exceeded",
+            "message": "Consumption limit exceeded."
+          },
+          "request_id": "c75d4f1a-4736-4d5d-82ac-305dc8b89c2f",
+          "retryable": true
+        }
+      }
+    },
+    {
+      "check": "the refusal is audited as monthly_limit_exceeded",
+      "pass": true,
+      "observed": {
+        "stage": "authorization",
+        "outcome": "error",
+        "reason_code": "monthly_limit_exceeded",
+        "response_status": 429
+      }
+    },
+    {
+      "check": "the refused call never reached the provider",
+      "pass": true,
+      "observed": []
+    },
+    {
+      "check": "limits set to tokens=1000000000 usd=None",
+      "pass": true,
+      "observed": {
+        "version": 7,
+        "incident_token_limit": 1000000000,
+        "monthly_usd_limit": null,
+        "updated_at": "2026-10-30T05:54:42.448999+00:00"
+      }
+    },
+    {
+      "check": "an unknown incident_id answers an audited 4xx",
+      "pass": true,
+      "observed": {
+        "error": {
+          "code": "contract_validation_failed",
+          "message": "Request validation failed."
+        },
+        "request_id": "73ddbeb6-cc64-4fc8-ab09-a0987b17924c",
+        "retryable": false
+      }
+    },
+    {
+      "check": "its audit names resource_not_found",
+      "pass": true,
+      "observed": {
+        "stage": "authorization",
+        "outcome": "error",
+        "reason_code": "resource_not_found",
+        "response_status": 422
+      }
+    },
+    {
+      "check": "the catalog was queried with the routed model",
+      "pass": true,
+      "observed": [
+        "/api/v1/models/z-ai/glm-5.3-flash/endpoints"
+      ]
+    },
+    {
+      "check": "limits set to tokens=None usd=None",
+      "pass": true,
+      "observed": {
+        "version": 8,
+        "incident_token_limit": null,
+        "monthly_usd_limit": null,
+        "updated_at": "2026-10-30T05:54:43.014643+00:00"
+      }
+    }
+  ],
+  "reservations": [
+    {
+      "model": "z-ai/glm-5.3-flash",
+      "provider": "relace",
+      "state": "settled",
+      "usd_exposure": "0.061302374400000000000000000000000000",
+      "settled_tokens": 1002,
+      "settled_usd_cost": "0.000050778600000000000000000000000000"
+    },
+    {
+      "model": "z-ai/glm-5.3-flash",
+      "provider": "relace",
+      "state": "settled",
+      "usd_exposure": "0.061302374400000000000000000000000000",
+      "settled_tokens": 1085,
+      "settled_usd_cost": "0.000055495300000000000000000000000000"
+    }
+  ],
+  "audited_calls": [
+    {
+      "outcome": "success",
+      "response_status": 200,
+      "billed_usd": "0.0000507786"
+    },
+    {
+      "outcome": "success",
+      "response_status": 200,
+      "billed_usd": "0.0000554953"
+    }
+  ],
+  "catalog_requests": [
+    "/api/v1/models/z-ai/glm-5.3-flash/endpoints"
+  ],
+  "result": "PASS"
+}

@@ -1,0 +1,193 @@
+{
+  "incident_id": "inc-e2e758-1e5f0042",
+  "model": "z-ai/glm-5.3-flash",
+  "steps": [
+    {
+      "request": "GET /v1/consumption-limits",
+      "status": 200
+    },
+    {
+      "request": "PUT /v1/consumption-limits",
+      "status": 200
+    },
+    {
+      "request": "POST /v1/incidents/inc-e2e758-1e5f0042/runs",
+      "status": 201
+    },
+    {
+      "request": "GET /v1/incidents/inc-e2e758-1e5f0042",
+      "status": 200
+    },
+    {
+      "request": "GET /__log",
+      "status": 200
+    },
+    {
+      "request": "GET /v1/consumption-limits",
+      "status": 200
+    },
+    {
+      "request": "PUT /v1/consumption-limits",
+      "status": 200
+    },
+    {
+      "request": "POST /v1/responses",
+      "status": 429
+    },
+    {
+      "request": "GET /__log",
+      "status": 200
+    },
+    {
+      "request": "GET /v1/consumption-limits",
+      "status": 200
+    },
+    {
+      "request": "PUT /v1/consumption-limits",
+      "status": 200
+    },
+    {
+      "request": "POST /v1/responses",
+      "status": 429
+    },
+    {
+      "request": "GET /__log",
+      "status": 200
+    },
+    {
+      "request": "GET /v1/consumption-limits",
+      "status": 200
+    },
+    {
+      "request": "PUT /v1/consumption-limits",
+      "status": 200
+    }
+  ],
+  "checks": [
+    {
+      "check": "limits set to tokens=None usd=100",
+      "pass": true,
+      "observed": {
+        "version": 13,
+        "incident_token_limit": null,
+        "monthly_usd_limit": "100",
+        "updated_at": "2026-10-30T05:38:22.991346+00:00"
+      }
+    },
+    {
+      "check": "investigation run accepted",
+      "pass": true,
+      "observed": 201
+    },
+    {
+      "check": "incident reached mitigating under a 100 USD limit",
+      "pass": false,
+      "observed": "investigating"
+    },
+    {
+      "check": "every model call booked and settled its exact cost",
+      "pass": false,
+      "observed": []
+    },
+    {
+      "check": "the consumption is audited for each call",
+      "pass": false,
+      "observed": []
+    },
+    {
+      "check": "limits set to tokens=None usd=0",
+      "pass": true,
+      "observed": {
+        "version": 14,
+        "incident_token_limit": null,
+        "monthly_usd_limit": "0",
+        "updated_at": "2026-10-30T05:38:24.776352+00:00"
+      }
+    },
+    {
+      "check": "a call over the limit answers 429 consumption_limit_exceeded",
+      "pass": true,
+      "observed": {
+        "status": 429,
+        "body": {
+          "error": {
+            "code": "consumption_limit_exceeded",
+            "message": "Consumption limit exceeded."
+          },
+          "request_id": "5bcb2f98-033c-4d9f-8a7f-555d38780f95",
+          "retryable": true
+        }
+      }
+    },
+    {
+      "check": "the refusal is audited as monthly_limit_exceeded",
+      "pass": false,
+      "observed": {
+        "stage": "authorization",
+        "outcome": "error",
+        "reason_code": "consumption_bounds_unavailable",
+        "response_status": 429
+      }
+    },
+    {
+      "check": "the refused call never reached the provider",
+      "pass": true,
+      "observed": []
+    },
+    {
+      "check": "limits set to tokens=1000000000 usd=None",
+      "pass": true,
+      "observed": {
+        "version": 15,
+        "incident_token_limit": 1000000000,
+        "monthly_usd_limit": null,
+        "updated_at": "2026-10-30T05:38:25.395231+00:00"
+      }
+    },
+    {
+      "check": "an unknown incident_id answers an audited 4xx",
+      "pass": false,
+      "observed": {
+        "error": {
+          "code": "consumption_limit_exceeded",
+          "message": "Consumption limit exceeded."
+        },
+        "request_id": "ca74bc0a-d896-4c19-a797-c1b8ee6e1a33",
+        "retryable": true
+      }
+    },
+    {
+      "check": "its audit names resource_not_found",
+      "pass": false,
+      "observed": {
+        "stage": "authorization",
+        "outcome": "error",
+        "reason_code": "consumption_bounds_unavailable",
+        "response_status": 429
+      }
+    },
+    {
+      "check": "the catalog was queried with the routed model",
+      "pass": false,
+      "observed": [
+        "/api/v1/models/triage-agent/endpoints"
+      ]
+    },
+    {
+      "check": "limits set to tokens=None usd=None",
+      "pass": true,
+      "observed": {
+        "version": 16,
+        "incident_token_limit": null,
+        "monthly_usd_limit": null,
+        "updated_at": "2026-10-30T05:38:25.990258+00:00"
+      }
+    }
+  ],
+  "reservations": [],
+  "audited_calls": [],
+  "catalog_requests": [
+    "/api/v1/models/triage-agent/endpoints"
+  ],
+  "result": "FAIL"
+}

@@ -1,0 +1,16 @@
+Issue #758 consumption-limit E2E, incident inc-e2e758-5e9289dd, model z-ai/glm-5.3-flash
+PASS limits set to tokens=None usd=100: {'version': 5, 'incident_token_limit': None, 'monthly_usd_limit': '100', 'updated_at': '2026-10-30T05:54:40.454412+00:00'}
+PASS investigation run accepted: 201
+PASS incident reached mitigating under a 100 USD limit: mitigating
+PASS every model call booked and settled its exact cost: [{'model': 'z-ai/glm-5.3-flash', 'provider': 'relace', 'state': 'settled', 'usd_exposure': '0.061302374400000000000000000000000000', 'settled_tokens': 1002, 'settled_usd_cost': '0.000050778600000000000000000000000000'}, {'model': 'z-ai/glm-5.3-flash', 'provider': 'relace', 'state': 'settled', 'usd_exposure': '0.061302374400000000000000000...
+PASS the consumption is audited for each call: [{'outcome': 'success', 'response_status': 200, 'billed_usd': '0.0000507786'}, {'outcome': 'success', 'response_status': 200, 'billed_usd': '0.0000554953'}]
+PASS limits set to tokens=None usd=0: {'version': 6, 'incident_token_limit': None, 'monthly_usd_limit': '0', 'updated_at': '2026-10-30T05:54:42.039826+00:00'}
+PASS a call over the limit answers 429 consumption_limit_exceeded: {'status': 429, 'body': {'error': {'code': 'consumption_limit_exceeded', 'message': 'Consumption limit exceeded.'}, 'request_id': 'c75d4f1a-4736-4d5d-82ac-305dc8b89c2f', 'retryable': True}}
+PASS the refusal is audited as monthly_limit_exceeded: {'stage': 'authorization', 'outcome': 'error', 'reason_code': 'monthly_limit_exceeded', 'response_status': 429}
+PASS the refused call never reached the provider: []
+PASS limits set to tokens=1000000000 usd=None: {'version': 7, 'incident_token_limit': 1000000000, 'monthly_usd_limit': None, 'updated_at': '2026-10-30T05:54:42.448999+00:00'}
+PASS an unknown incident_id answers an audited 4xx: {'error': {'code': 'contract_validation_failed', 'message': 'Request validation failed.'}, 'request_id': '73ddbeb6-cc64-4fc8-ab09-a0987b17924c', 'retryable': False}
+PASS its audit names resource_not_found: {'stage': 'authorization', 'outcome': 'error', 'reason_code': 'resource_not_found', 'response_status': 422}
+PASS the catalog was queried with the routed model: ['/api/v1/models/z-ai/glm-5.3-flash/endpoints']
+PASS limits set to tokens=None usd=None: {'version': 8, 'incident_token_limit': None, 'monthly_usd_limit': None, 'updated_at': '2026-10-30T05:54:43.014643+00:00'}
+PASS: 14 checks
