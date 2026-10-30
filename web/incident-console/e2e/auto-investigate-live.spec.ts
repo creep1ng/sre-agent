@@ -13,6 +13,8 @@ import { expect, test, type APIRequestContext, type Page } from "@playwright/tes
  *    why no investigation started, or a run appears anyway.
  * One run decides one episode (AUTO_INVESTIGATE=granted|no-grant): the next scenario needs
  * `demo_env.py reset` and `fail` for a new alert.
+ * With Grafana alert intake (#765) the stack declares a firing alert before any card can: run it
+ * with `ALERT_INTAKE_PRINCIPAL_ID=` (empty) in the setup config, so the card stays `Nueva`.
  */
 
 const SCENARIO = process.env.AUTO_INVESTIGATE ?? "";

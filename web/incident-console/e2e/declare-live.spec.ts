@@ -11,6 +11,8 @@ import { expect, test, type APIRequestContext } from "@playwright/test";
  * 5. the card does not show `Declarada` with a link to the incident.
  * One run declares one episode: a declared episode stays declared, so the next run needs
  * `demo_env.py reset` and `fail` for a new alert.
+ * With Grafana alert intake (#765) the stack declares a firing alert before any card can: run it
+ * with `ALERT_INTAKE_PRINCIPAL_ID=` (empty) in the setup config, so the card stays `Nueva`.
  */
 
 const enabled = process.env.LIVE_DECLARE === "1" && Boolean(process.env.DEMO_HUMAN_API_KEY);

@@ -11,6 +11,9 @@ import { expect, test, type APIRequestContext, type Page } from "@playwright/tes
  * 2. a version that went stale while the popover was open ends in an error instead of one retry;
  * 3. linking offers no real eligible incident, or links to another one;
  * 4. a refused decision shows a status code, a version or an operation instead of Spanish text.
+ * With Grafana alert intake (#765) the stack declares a firing alert before any card can: run this
+ * journey with `ALERT_INTAKE_PRINCIPAL_ID=` (empty) in the setup config, so intake records the
+ * alert and leaves it `Nueva` for the console.
  */
 
 const scenario = process.env.LIVE_TRIAGE ?? "";
@@ -84,15 +87,19 @@ test.describe("descartar y vincular desde la tarjeta contra la pila real", () =>
       expect(run.status()).toBe(201);
       // Episode 2: the host ends the failure (`demo_env.py reset`) on need-reset and injects it
       // again (`demo_env.py fail`) on need-fail; the API then reports a new real alert.
+      // Episode 1 ends when its alert leaves the live list (Grafana's `resolved`); episode 2 is
+      // the next alert of the same service.
       const live = async () =>
-        (await (await api.get(`${BASE}/api/v1/alerts`)).json()) as {
-          rules: { state: string }[];
-          alerts: { alert_id: string }[];
-        };
-      const next = async () => (await live()).alerts.find((alert) => alert.alert_id !== first)?.alert_id ?? "";
+        ((await (await api.get(`${BASE}/api/v1/alerts`)).json()) as { alerts: { alert_id: string; service: string }[] })
+          .alerts;
+      const service = (await live()).find((alert) => alert.alert_id === first)?.service;
+      const next = async () =>
+        (await live()).find((alert) => alert.alert_id !== first && alert.service === service)?.alert_id ?? "";
       const deadline = Date.now() + 360_000;
       writeFileSync(`${DIR}/need-reset`, new Date().toISOString());
-      await expect.poll(async () => (await live()).rules[0].state, { timeout: 360_000, intervals: [5_000] }).toBe("ok");
+      await expect
+        .poll(async () => (await live()).some((alert) => alert.alert_id === first), { timeout: 360_000, intervals: [5_000] })
+        .toBe(false);
       writeFileSync(`${DIR}/need-fail`, new Date().toISOString());
       await expect.poll(next, { timeout: deadline - Date.now(), intervals: [5_000] }).toMatch(/^alt-/);
       alertId = await next();
