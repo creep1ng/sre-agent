@@ -5,7 +5,8 @@
 #
 # incidents: builds (or reuses) the production-browser stack (compose.yaml + compose.e2e.yaml),
 #   seeds the demo grants and one stamped incident per journey, then runs war-room-runs-real,
-#   war-room-reasoning-real, review-mitigation-real, war-room-follow-real and postmortem-journey.
+#   war-room-reasoning-real, review-mitigation-real, war-room-follow-real and postmortem-journey,
+#   and last the Grafana alert intake journey (scripts/alert_intake_journey.py, #765).
 # executor: the deploy-executor journey (#720/#743) and its socket-down case.
 # Compose reads the untracked .env (from .env.example). The OpenRouter keys are forced empty, so
 # no investigation reaches a model provider. Remove the project afterwards with
@@ -19,6 +20,9 @@ set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 : "${COMPOSE_PROJECT_NAME:?set a unique COMPOSE_PROJECT_NAME; this script never uses the default}"
 export COMPOSE_PROJECT_NAME OPENROUTER_API_KEY="" OPENROUTER_MANAGEMENT_API_KEY=""
+# A fresh intake secret per run; the .env placeholder never reaches the API.
+ALERT_INTAKE_GRAFANA_SECRET="$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
+export ALERT_INTAKE_GRAFANA_SECRET
 ARTIFACTS="${JOURNEY_ARTIFACTS:-$(mktemp -d "${TMPDIR:-/tmp}/real-journeys.XXXXXX")}"
 mkdir -p "$ARTIFACTS"
 COMPOSE=(docker compose --project-directory "$ROOT" -f "$ROOT/compose.yaml" -f "$ROOT/compose.e2e.yaml")
@@ -48,6 +52,20 @@ run_journey() {
     failed=1
   fi
   printf '%-20s %s rc=%s [%s] %ss\n' "$name" "$verdict" "$rc" "$counts" "$((SECONDS - start))" \
+    | tee -a "$ARTIFACTS/summary.txt"
+}
+
+# run_check NAME COMMAND...: a journey outside the browser; it passes when the command exits 0.
+run_check() {
+  local name=$1 rc=0 start=$SECONDS verdict=PASS
+  shift
+  "$@" > "$ARTIFACTS/$name.log" 2>&1 || rc=$?
+  cat "$ARTIFACTS/$name.log"
+  if ((rc != 0)); then
+    verdict=FAIL
+    failed=1
+  fi
+  printf '%-20s %s rc=%s %ss\n' "$name" "$verdict" "$rc" "$((SECONDS - start))" \
     | tee -a "$ARTIFACTS/summary.txt"
 }
 
@@ -123,6 +141,10 @@ EOF
   kill "$follower" 2> /dev/null || true
   wait "$follower" || echo "war-room-follow: the second seed did not finish (see its log)"
   run_journey postmortem e2e -e POSTMORTEM_INCIDENT="inc-vc-pm$STAMP" -- postmortem-journey
+  # Last: intake declares incidents of its own, which no journey above expects.
+  mkdir -p "$ARTIFACTS/alert-intake"
+  run_check alert-intake "${SEED[@]}" --user "$(id -u):$(id -g)" -e ALERT_INTAKE_GRAFANA_SECRET \
+    -v "$ARTIFACTS/alert-intake:/artifacts" seed python scripts/alert_intake_journey.py
 }
 
 executor() {
