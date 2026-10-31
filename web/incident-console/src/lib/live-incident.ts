@@ -93,8 +93,13 @@ export function useLiveIncident(incidentId: string | undefined) {
         const detail = body(await incidentApi.detail(token!, incidentId!, signal));
         for (const summary of detail.runs) {
           const seen = known.get(summary.run_id);
-          if (seen && seen.version === summary.version && seen.state.updated_at === summary.updated_at) continue;
-          const run = body(await incidentApi.run(token!, incidentId!, summary.run_id, signal));
+          // A running run appends receipts without changing its summary, so it is read every time.
+          const ended = seen && seen.state.status !== "running" && seen.state.status !== "awaiting_human";
+          if (ended && seen.version === summary.version && seen.state.updated_at === summary.updated_at) continue;
+          const read = await incidentApi.run(token!, incidentId!, summary.run_id, signal);
+          // A transition landing between the reads answers 503; the run keeps its last state.
+          if (read.kind === "transient") continue;
+          const run = body(read);
           const events = [...(seen?.events ?? [])];
           let cursor = seen?.cursor ?? null;
           for (;;) {
