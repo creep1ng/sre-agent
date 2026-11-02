@@ -1,0 +1,42 @@
+# The local full flow (compose.local-flow.yaml) with the EC2 path of #724: the deploy-executor with
+# the EC2 catalog (agent/executor/catalog.otel-aws.v1.yaml) and a local stand-in of the instance's
+# flag listener, the instance's own `mcp_guest.py serve-flags` on state that
+# scripts/local_flow_flags.py seeds in $LOCAL_FLOW_DIR/otel-state. On EC2, connect-mcp links the
+# real listener as `otel-flags` instead. Use after compose.yaml and compose.local-flow.yaml.
+services:
+  api:
+    environment:
+      DEPLOY_EXECUTOR_URL: http://deploy-executor:8000
+
+  deploy-executor:
+    environment:
+      DEPLOY_EXECUTOR_CATALOG: /app/agent/executor/catalog.otel-aws.v1.yaml
+      DEPLOY_EXECUTOR_FLAGS_URL: http://otel-flags:17802
+    env_file: ["${LOCAL_FLOW_DIR:-/tmp/local-flow}/otel-state/flag-write.env"]
+    networks: [executor-call, flags-standin]
+
+  # The instance's listener; `docker compose restart flagd` is a no-op shim, no flagd runs here.
+  # Inject a fault as `otel_ec2.py fail` does on the instance:
+  #   docker compose ... exec otel-flags sh -c 'PATH=/tmp:$$PATH python /guest/mcp_guest.py fail --flag paymentUnreachable'
+  otel-flags:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    entrypoint: ["sh", "-c", "printf '#!/bin/sh\\nexit 0\\n' >/tmp/docker && chmod +x /tmp/docker && PATH=/tmp:$$PATH exec \"$$@\"", "--"]
+    command: ["python", "/guest/mcp_guest.py", "serve-flags"]
+    environment:
+      OTEL_FLAGS_LISTEN: 0.0.0.0
+    volumes:
+      - ./scripts/otel_demo/mcp_guest.py:/guest/mcp_guest.py:ro
+      - ${LOCAL_FLOW_DIR:-/tmp/local-flow}/otel-state:/var/lib/otel-demo-sre
+    read_only: true
+    tmpfs: ["/tmp:exec"]  # the shim runs from there
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    networks: [flags-standin]
+
+networks:
+  # The executor and the stand-in only, as `<network>-flags` is on EC2.
+  flags-standin:
+    internal: true
