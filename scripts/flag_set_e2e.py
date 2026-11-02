@@ -20,7 +20,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sre_agent.executor.signature import SIGNATURE_HEADER, TIMESTAMP_HEADER, sign
 
@@ -216,8 +216,18 @@ def flow():
     step("the flag is off on the demo", flags()[FLAG]["variant"] == "off", flags=flags())
 
     def resolved():
+        # Only an episode that started with this fault: an earlier one may have resolved already.
+        since = datetime.fromisoformat(record["started_at"]) - timedelta(minutes=1)
         alerts = api("/v1/alerts")[1] or {}
-        return next((a for a in alerts.get("resolved") or [] if a.get("service") == SERVICE), None)
+        return next(
+            (
+                a
+                for a in alerts.get("resolved") or []
+                if a.get("service") == SERVICE
+                and datetime.fromisoformat(a["observed_at"].replace("Z", "+00:00")) >= since
+            ),
+            None,
+        )
 
     alert = until("the alert resolves", resolved)
     step("the alert resolved", True, condition=alert["origin"]["condition"])
