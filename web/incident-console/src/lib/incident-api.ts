@@ -116,6 +116,25 @@ export interface ChangeEvent {
   occurred_at: string;
 }
 
+/** #870: what the deploy-executor may run, who runs it once a person approves, and what it ran. */
+export interface ActionCatalog {
+  executor_status: "available" | "unavailable" | "not_configured";
+  services: { service: string; operations: CatalogOperation[] }[];
+}
+
+export interface CatalogOperation {
+  operation: string;
+  /** Null when the executor did not answer; `allowed` null when it cannot list the values now. */
+  parameters: { name: string; allowed: string[] | null }[] | null;
+  runner: Principal | null;
+  executions: { occurred_at: string; outcome: "succeeded" | "refused" | "failed"; reason_code: string | null; incident_id: string | null; approved_by: Principal | null }[];
+}
+
+export interface Principal {
+  principal_id: string;
+  display_name: string | null;
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -166,6 +185,8 @@ const isPage = (body: unknown): body is EventPage =>
   isObject(body) && Array.isArray(body.events) && typeof body.next_cursor === "string";
 const isContext = (body: unknown): body is { reasoning: Reasoning } =>
   isObject(body) && isObject(body.reasoning) && Array.isArray(body.reasoning.hypotheses) && Array.isArray(body.reasoning.evidence);
+const isCatalog = (body: unknown): body is ActionCatalog =>
+  isObject(body) && typeof body.executor_status === "string" && Array.isArray(body.services);
 const isChanges = (body: unknown): body is { changes: ChangeEvent[] } => isObject(body) && Array.isArray(body.changes);
 
 const at = (id: string) => `/incidents/${encodeURIComponent(id)}`;
@@ -183,6 +204,7 @@ export const incidentApi = {
     call(token, `${at(id)}/runs/${encodeURIComponent(run)}/context`, signal, isContext),
   changes: (token: string, service: string, signal: AbortSignal) =>
     call(token, `/changes?service=${encodeURIComponent(service)}&limit=5`, signal, isChanges),
+  catalog: (token: string, signal: AbortSignal) => call(token, "/action-catalog", signal, isCatalog),
   whoami: (token: string, signal: AbortSignal) =>
     call(token, "/whoami", signal, (body): body is { principal_id: string } => isObject(body) && typeof body.principal_id === "string"),
   /** A governed human command on a run (approve_mitigation, reject_mitigation); the key replays one submission. */
