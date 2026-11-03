@@ -1,0 +1,140 @@
+{
+  "started_at": "2026-11-03T04:45:45+00:00",
+  "steps": [
+    {
+      "elapsed_s": 2.2,
+      "incident_id": "inc-992f265d90a3e6db805f5321413d6a3c",
+      "ok": true,
+      "step": "incident declared from the alert"
+    },
+    {
+      "description": "Apagar el flag paymentUnreachable que rompe checkout.",
+      "elapsed_s": 22.0,
+      "execution_mode": "simulated",
+      "ok": true,
+      "operation": {
+        "operation": "flag.set",
+        "parameters": {
+          "flag": "paymentUnreachable",
+          "variant": "off"
+        },
+        "service": "checkout"
+      },
+      "state": "mitigating",
+      "step": "the proposal names the catalog operation"
+    },
+    {
+      "elapsed_s": 22.1,
+      "offers": [
+        {
+          "allowed": [
+            "off"
+          ]
+        },
+        {
+          "allowed": [
+            "off"
+          ]
+        }
+      ],
+      "ok": true,
+      "prompts": 9,
+      "step": "no prompt showed the agent a flag's current value"
+    },
+    {
+      "elapsed_s": 22.1,
+      "ok": true,
+      "refusal": [
+        "Your previous reply was rejected: paymentFailure is already off on the demo, so it is not the cause and setting it changes nothing; 4 steps are left: before proposing again, measure what tells the cause apart from the operation just refused, and search authorized_bok_collections for how each candidate shows, propose a hypothesis citing it, then its mitigation. Reply again."
+      ],
+      "step": "proposing paymentFailure, already off, was refused at proposal time with the reason"
+    },
+    {
+      "body": {
+        "current_state": "verifying",
+        "cursor": "seq:9",
+        "incident_id": "inc-992f265d90a3e6db805f5321413d6a3c",
+        "pending_command": null,
+        "run_id": "run_2e9e1552d64694ac",
+        "status": "running",
+        "terminated_reason": null,
+        "updated_at": "2026-11-03T04:46:07.501337Z",
+        "workflow_version": "1.0.0"
+      },
+      "elapsed_s": 22.4,
+      "ok": true,
+      "status": 202,
+      "step": "approved through the API"
+    },
+    {
+      "elapsed_s": 22.6,
+      "ok": true,
+      "receipt": {
+        "after": {
+          "flag": "paymentUnreachable",
+          "variant": "off"
+        },
+        "before": {
+          "flag": "paymentUnreachable",
+          "variant": "on"
+        },
+        "duration_ms": 18,
+        "executed_at": "2026-11-03T04:46:07.461Z",
+        "execution_id": "exe_706ba62421f059be",
+        "operation": "flag.set",
+        "outcome": "flag_set",
+        "parameters": {
+          "flag": "paymentUnreachable",
+          "variant": "off"
+        },
+        "replayed": false,
+        "service": "checkout",
+        "status": 200
+      },
+      "state": "verifying",
+      "step": "the executor ran flag.set and the incident is verifying"
+    },
+    {
+      "elapsed_s": 22.6,
+      "flags": {
+        "paymentFailure": {
+          "allowed": [
+            "off"
+          ],
+          "variant": "off"
+        },
+        "paymentUnreachable": {
+          "allowed": [
+            "off"
+          ],
+          "variant": "off"
+        }
+      },
+      "ok": true,
+      "step": "the flag is off on the demo"
+    },
+    {
+      "condition": "checkout-payment-error-rate: resolved at 2026-11-03T04:46:08Z",
+      "elapsed_s": 24.8,
+      "ok": true,
+      "step": "the alert resolved"
+    },
+    {
+      "elapsed_s": 24.9,
+      "ok": true,
+      "step": "the timeline tells what ran",
+      "timeline": [
+        "Investigation started.",
+        "Investigation dispatch started.",
+        "Investigation continued.",
+        "Investigation proposed a hypothesis.",
+        "Investigation continued.",
+        "Investigation proposed a hypothesis.",
+        "Mitigation proposed.",
+        "Investigation proposed a mitigation.",
+        "Investigation dispatch ended: success.",
+        "Mitigation approved; the deploy-executor ran flag.set on checkout: flag_set (paymentUnreachable \u2192 off)."
+      ]
+    }
+  ]
+}
