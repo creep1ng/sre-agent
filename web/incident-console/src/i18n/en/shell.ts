@@ -6,7 +6,6 @@ export default {
   "nav.inbox": "Inbox",
   "nav.incidents": "Incidents",
   "nav.admin": "Administration",
-  "nav.governance": "AI governance",
   "nav.sections": "Console sections",
   "nav.title": "Navigation",
   "nav.fold": "Collapse navigation",

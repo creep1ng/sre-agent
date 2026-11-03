@@ -4,7 +4,6 @@ const shell = {
   "nav.inbox": "Bandeja",
   "nav.incidents": "Incidentes",
   "nav.admin": "Administración",
-  "nav.governance": "Gobierno de IA",
   "nav.sections": "Secciones de la consola",
   "nav.title": "Navegación",
   "nav.fold": "Plegar navegación",

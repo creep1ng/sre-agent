@@ -185,3 +185,13 @@ The maintainer reviewed the work shipped on 2026-10-30 and the local run of #765
 | PRs that add Alembic revisions are renumbered and chained before each merge. | Several stacks each added `20261030_01`; merging them broke `main` until #846. | #846 |
 | The investigator's model-call timeout follows `OPENROUTER_TIMEOUT_SECONDS`. | A fixed 45 s cut calls the provider may take 60 s to answer. | #843, #844 |
 | The local OTel demo gives `product-catalog` and `checkout` 64 MiB of memory instead of upstream's 20 MiB. | At 20 MiB the store starves and fires false alerts. | #818 |
+
+## Sixth round of decisions (2026-11-02)
+
+The maintainer reviewed the administration plane rewritten inside `/app/admin` in the RC-2 style.
+
+| Decision | Reason | Issue |
+| --- | --- | --- |
+| The previous administration pages under `public/admin` are removed now, Triage included, with the browser suites and the CI job that only exercised them. Their old addresses redirect to `/app/admin` and to the inbox. | Identities, permissions, models and resources, consumption and audit live in `/app/admin`; the RC-2 inbox carries triage. Two consoles for the same task split the evidence. | #487, #847, #715 |
+| Publishing BoK collections leaves the limbo it had been in since sprint 5 and is built now: a governed publish route and a «Conocimiento» page in `/app/admin`. | The BoK has been readable by the agent since #332, but content entered only through the seed command, so no one could add or check a collection without the CLI. #779 also needs a write path for the BoK entries a human accepts. | #33, #779 |
+| Which part of administration the individual tier sees is decided later. | It needs its own design and tests; the solo tier's scope of the fifth round still holds. | #847 |

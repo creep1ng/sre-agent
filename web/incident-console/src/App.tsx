@@ -9,6 +9,11 @@ import { useApplyTheme } from "@/hooks/use-theme";
 import { resumePolling, stopPolling } from "@/lib/live";
 import { appMode } from "@/lib/mode";
 import { subscribeNotices, useStore } from "@/lib/store";
+import { AuditPage } from "@/features/admin/audit-page";
+import { ConsumptionPage } from "@/features/admin/consumption-page";
+import { IdentitiesPage } from "@/features/admin/identities-page";
+import { PermissionsPage } from "@/features/admin/permissions-page";
+import { ResourcesPage } from "@/features/admin/resources-page";
 import { InboxPage } from "@/pages/inbox-page";
 import { IncidentPage } from "@/pages/incident-page";
 import { IncidentsPage } from "@/pages/incidents-page";
@@ -92,6 +97,14 @@ export function App() {
             <Route index element={<InboxPage />} />
             <Route path="incidentes" element={<IncidentsPage />} />
             <Route path="incidentes/:incidentId" element={<IncidentPage />} />
+            <Route path="admin">
+              <Route index element={<Navigate to="identidades" replace />} />
+              <Route path="identidades" element={<IdentitiesPage />} />
+              <Route path="permisos" element={<PermissionsPage />} />
+              <Route path="recursos" element={<ResourcesPage />} />
+              <Route path="consumo" element={<ConsumptionPage />} />
+              <Route path="auditoria" element={<AuditPage />} />
+            </Route>
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>
         </Routes>

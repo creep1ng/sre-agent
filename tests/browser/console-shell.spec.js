@@ -61,16 +61,16 @@ test("la raíz abre la consola con las dos secciones y Alertas como vista inicia
   const governance = page.getByRole("list", { name: "Gobierno de IA" });
   await expect(incidents.getByRole("link")).toHaveText([
     "Alertas",
-    "Triage",
     "War room",
     "Decisiones",
     "Postmortem",
   ]);
   await expect(governance.getByRole("link")).toHaveText([
-    "Principals",
-    "Recursos y aliases",
-    "Grants",
-    "Auditoría y consumo",
+    "Identidades",
+    "Permisos",
+    "Modelos y recursos",
+    "Consumo",
+    "Auditoría",
   ]);
   await expect(page.locator("[data-console-nav][aria-current='page']")).toHaveText("Alertas");
   await expect(page.locator(".console-breadcrumb")).toContainText("Atención a incidentes");
