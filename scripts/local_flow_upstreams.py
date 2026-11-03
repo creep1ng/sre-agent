@@ -6,6 +6,10 @@ Like scripts/live_triage_upstreams.py, the stand-in delivers each rule below to 
 POST /v1/alert-intake/grafana every two seconds, but only while the file named after the rule in
 FLOW_DIR reads `firing`; writing anything else afterwards sends one `resolved` delivery. The
 Grafana MCP answers every Prometheus query with 42 server errors of the alert's service.
+A rule file reading `flag:<name>` fires instead while that flag is not `off` in the flag stand-in
+of compose.local-flow-flags.yaml (#724), so approving its flag.set resolves the alert. Without
+current flag values in the catalog, the scripted model proposes the listed flags in order, and
+the runtime refuses one that is already off.
 
 LOCAL_FLOW_MODEL=real keeps the configured provider (OPENROUTER_API_KEY in .env); otherwise the
 model is scripted like scripts/interrupt_policy_upstreams.py: one measured query, a hypothesis
@@ -33,11 +37,31 @@ RULES = {
 }
 INTAKE = "http://127.0.0.1:8000/v1/alert-intake/grafana"
 STATE = re.compile(r"^State: (.*)$", re.MULTILINE)
+REFUSED = re.compile(r"rejected: (\w+) is already ")
 
 
-def decide(state: dict) -> dict:
+def decide(state: dict, rejected: set[str] = frozenset()) -> dict:
     incident, collected = state["incident"], state["collected_evidence"]
     service = incident["alert"].get("service") or "sre-checkout"
+    # The catalog lists flags without their current values (#724): the scripted model tries them
+    # in order, and skips one the runtime refused as already off.
+    flags = (state.get("service_operations") or {}).get("flags") or {}
+    candidates = [name for name in flags if name not in rejected]
+    if incident["hypotheses"] and candidates:  # the executor's catalog offers flag.set
+        flag, variant = candidates[0], flags[candidates[0]]["allowed"][0]
+        return {
+            "action": "propose_mitigation",
+            "description": f"Apagar el flag {flag} que rompe {service}.",
+            "steps": [f"Poner {flag} en {variant} con flag.set."],
+            "risk": "low",
+            "verification_check": f"Los errores de {service} vuelven a cero.",
+            "based_on_hypothesis": incident["hypotheses"][-1]["hypothesis_id"],
+            "operation": {
+                "service": service,
+                "operation": "flag.set",
+                "parameters": {"flag": flag, "variant": variant},
+            },
+        }
     if incident["hypotheses"]:
         return {
             "action": "propose_mitigation",
@@ -72,10 +96,11 @@ class ScriptedModel:
     async def create(self, request: ProviderRequest) -> ProviderResult:
         await asyncio.sleep(float(os.environ.get("STEP_SECONDS") or 2))
         state = json.loads(STATE.findall(request.input)[-1])
+        rejected = set(REFUSED.findall(request.input))
         return ProviderResult(
             response_id=f"resp_{secrets.token_hex(8)}",
             model=request.model,
-            text=json.dumps(decide(state)),
+            text=json.dumps(decide(state, rejected)),
             provider=request.provider,
         )
 
@@ -94,7 +119,14 @@ class GrafanaMCP:
 
 def _firing(rule: str) -> bool:
     path = FLOW_DIR / rule
-    return path.is_file() and path.read_text().strip() == "firing"
+    content = path.read_text().strip() if path.is_file() else ""
+    if content.startswith("flag:"):
+        try:
+            flags = json.loads((FLOW_DIR / "otel-state/flagd/demo.flagd.json").read_text())
+        except (OSError, ValueError):
+            return False
+        return flags["flags"][content[5:]]["defaultVariant"] != "off"
+    return content == "firing"
 
 
 def _now() -> str:
