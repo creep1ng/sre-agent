@@ -50,6 +50,10 @@ stops or destroys OTel and never imports files from another branch/worktree.
 | `SRE_RUNTIME_SUBNET`, `SRE_CONSUMER_SUBNET` | Optional private, nonoverlapping IPv4 CIDRs, selected after checking local networks when Docker pools are exhausted |
 | `SRE_ENABLE_PAID_LLM` | `0`; only explicit `1` plus API-owned `OPENROUTER_API_KEY` enables paid investigation calls |
 | `TRIAGE_AGENT_*`, `REMEDIATION_AGENT_*` | Existing seed assignments; aliases stay `triage-agent`/`remediation-agent` |
+| `TELEGRAM_BOT_TOKEN` | Empty; when set, setup also starts the Telegram gateway ([Telegram channel](telegram-channel.md)) |
+| `SRE_PUBLIC_HOST` | `127.0.0.1`; the host the operator opens the console on (for example a tailnet IP). With `WEB_PORT` it gives the chat's console link, `http://<host>:<WEB_PORT>/app/` |
+| `CONSOLE_PUBLIC_URL` | Empty; overrides the derived console link, for example behind a proxy |
+| `TELEGRAM_TIMEZONE` | Empty (UTC); the IANA zone chat messages tell time in, for example `America/Bogota` |
 
 ## Prepared AWS connection
 
@@ -104,7 +108,9 @@ For a private configuration elsewhere, add `--env-file /absolute/private/file.en
 The command validates inputs/Docker/ports/isolation, runs existing migrations,
 ordinary seed and MCP seed, prepares explicit demo permissions through the
 existing domain service, starts API/web and probes governed MCP metric/log calls.
-It prints the operational API/web URLs and whether paid LLM is enabled. Readiness
+With `TELEGRAM_BOT_TOKEN` set it also starts `telegram-gateway`, passing it the derived
+`CONSOLE_PUBLIC_URL`. It prints the operational API/web URLs, whether paid LLM is enabled and
+the console link the chat uses. Readiness
 allows empty signal results: connection success is not recovery evidence.
 
 Repeat the same command. It retains credentials, principal/grant IDs, incidents,
@@ -114,7 +120,13 @@ The demo human receives workflow/triage permissions; `incident-harness` has its
 own LLM seed grant and direct discovery plus two read-only MCP invocation grants.
 It receives no run approval. Setup catalogs the enrolled operations of `sre-checkout`, the
 demo's own service, as `service_operation` resources and grants it only `mitigation.execute` on
-`sre-checkout:deployment.rollback` (#722). `restricted-harness` receives no setup grants.
+`sre-checkout:deployment.rollback` (#722), plus `checkout:flag.set` and `payment:flag.set` for
+the store on EC2 (#724), which only the EC2 catalog enrols.
+Setup also starts the RC-2 console (`incident-console`), so `/app/` answers. With
+`SRE_OTEL_MODE=aws` it starts the deploy-executor with `agent/executor/catalog.otel-aws.v1.yaml`
+on the `<SRE_MCP_NETWORK>-flags` network `connect-mcp` created, gives it `flag-write.env`, and
+points the api at it. The executor has no Docker proxy there. aws mode then also requires
+`DEPLOY_EXECUTOR_SIGNING_KEY` (32+ characters) and `flag-write.env` in `DEMO_STATE_DIR`. `restricted-harness` receives no setup grants.
 Audit is read using the existing admin human, not broad audit authority for the
 investigator. Provider/MCP secrets stay API-owned; the standalone harness is
 confined to its internal API-consumer network.

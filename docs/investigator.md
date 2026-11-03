@@ -70,9 +70,11 @@ active dispatch alone. A process interruption (an API restart mid-dispatch) leav
 still-pending receipt; when the API starts again, it claims every `running` run with a pending
 intent and no outcome that no live process holds, records `unknown` with `producer_interrupted`
 and ends the run `needs_human` (#704). So does an exact idempotent start replay. Nothing
-redispatches such a run: a person retries with a new run. A hand-off that fails before its claim
-(for example the agent identity cannot be read) still claims the run and ends it with
-`investigator_failed`, so no run stays `running` with no dispatcher. Terminal outcomes are immutable
+redispatches such a run: a person retries with a new run. A hand-off that fails (the agent
+identity cannot be read, or the outcome cannot be written) claims the run again and ends it with
+`investigator_failed`, even over the intent its failed attempt left. If that fails too (the
+database does not answer), the failure is logged with the incident and the run, and the run stays
+`running` until the next startup's sweep ends it, once its intent was written. Terminal outcomes are immutable
 on replay, so the service never repeats an ambiguous external call. Receipt metadata contains only correlation IDs and bounded
 status/reason codes, not prompts, model output, credentials, or raw tool arguments.
 An MCP HTTP 422 contract rejection is a `confirmed_failure`: validation runs before the
@@ -162,9 +164,11 @@ before and after, and when it ran).
 - A verdict cites at least one item this verification measured with data. The incident's
   earlier evidence shows the service before the mitigation ran, and a query with no data shows
   nothing. Otherwise it is invalid output, retried once with the reason.
-- The prompt states what ran and the check, and offers no BoK, operations or past incidents.
+- The prompt states what ran and the check, asks for a window that starts after the receipt's
+  `executed_at`, and offers no BoK, operations or past incidents.
 
-The API dispatches it `VERIFICATION_DELAY_SECONDS` (60 by default) after an approval that ran
+The API dispatches it `VERIFICATION_DELAY_SECONDS` (60 by default; `compose.yaml` passes 150, the
+alert rule's 2 min window plus margin) after an approval that ran
 its operation, as the run's second dispatch, `{run_id}-verify`, with its own receipts. The wait
 lives in the API process: after a restart, the manual commands decide. A passed verdict applies
 `verification_passed` (to `resolved`) and a failed one `verification_failed` (to

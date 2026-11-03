@@ -1,6 +1,8 @@
 # ruff: noqa: I001
 """Single composition root for all runtime planes."""
 
+import asyncio
+
 import httpx
 from fastapi import FastAPI
 from pathlib import Path
@@ -8,6 +10,7 @@ from typing import Any
 
 from sre_agent import control, harness, incident
 from sre_agent.bok.retrieval import BoKRetrievalService, bok_router
+from sre_agent.chat.taps import TapWorker
 from sre_agent.gateway import health
 from sre_agent.gateway.alert_intake import AlertIntakeService, alert_intake_router
 from sre_agent.gateway.alerts import LiveAlertsService, alerts_router
@@ -35,6 +38,7 @@ from sre_agent.control.consumption_limits import (
 )
 from sre_agent.gateway.responses import AuditStore, PostgresAuditStore, ResponsesService, responses_router  # noqa: E501  # fmt: skip
 from sre_agent.gateway.incidents import IncidentQueryService, incident_router
+from sre_agent.gateway.action_catalog import ActionCatalogService, action_catalog_router
 from sre_agent.gateway.execution import OperationExecutor
 from sre_agent.gateway.investigation import InvestigationRunDispatcher
 from sre_agent.gateway.run_context import RunContextService, run_context_router
@@ -152,22 +156,33 @@ def create_application(
             )
         )
     )
-    application.include_router(
-        commands_router(
-            RunCommandService(
-                database.sessions,
-                workflow,
-                incident_runtime,
-                executor=OperationExecutor(
-                    database.sessions,
-                    incident_runtime,
-                    runtime_settings,
-                    audit=audit_store or PostgresAuditStore(database.sessions),
-                ),
-                verifier=investigation_dispatcher,
-            )
-        )
+    commands = RunCommandService(
+        database.sessions,
+        workflow,
+        incident_runtime,
+        executor=OperationExecutor(
+            database.sessions,
+            incident_runtime,
+            runtime_settings,
+            audit=audit_store or PostgresAuditStore(database.sessions),
+        ),
+        verifier=investigation_dispatcher,
     )
+    application.include_router(commands_router(commands))
+    if runtime_settings.chat_taps_worker:
+        # A Telegram tap runs here, on the console's path with the executor (#722, #767).
+        worker: list[asyncio.Task[None]] = []
+
+        async def start_taps() -> None:
+            worker.append(asyncio.create_task(TapWorker(database, commands).run()))
+
+        async def stop_taps() -> None:
+            for task in worker:
+                task.cancel()
+            await asyncio.gather(*worker, return_exceptions=True)
+
+        application.add_event_handler("startup", start_taps)
+        application.add_event_handler("shutdown", stop_taps)
     application.include_router(
         triage_router(TriageHttpService(database, workflow, investigator=investigation_dispatcher))
     )
@@ -175,6 +190,22 @@ def create_application(
         postmortems_router(
             PostmortemService(
                 database.sessions, workflow, lambda: PostgresIncidentUnitOfWork(database)
+            )
+        )
+    )
+    application.include_router(
+        action_catalog_router(
+            ActionCatalogService(
+                database.sessions,
+                workflow,
+                lambda: PostgresIncidentUnitOfWork(database),
+                # The same executor client an approval uses: its catalog and grant check (#870).
+                OperationExecutor(
+                    database.sessions,
+                    incident_runtime,
+                    runtime_settings,
+                    audit=audit_store or PostgresAuditStore(database.sessions),
+                ),
             )
         )
     )
