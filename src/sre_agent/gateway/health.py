@@ -6,7 +6,7 @@ import psycopg
 from fastapi import APIRouter, Response, status
 
 ReadinessProbe = Callable[[], Awaitable[None]]
-REQUIRED_SCHEMA_VERSION = "20261225_01"
+REQUIRED_SCHEMA_VERSION = "20261225_02"
 
 
 def postgres_readiness_probe(database_url: str) -> ReadinessProbe:
