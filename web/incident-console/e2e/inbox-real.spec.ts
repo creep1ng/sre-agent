@@ -129,6 +129,8 @@ test("a lost answer is said, and the page is fresh soon after the API answers ag
   await Promise.all(pages.map(async ({ name, path, locale, scheme, width, connect, words }) => {
     const page = await browser.newPage({ locale, colorScheme: scheme, viewport: { width, height: 900 } });
     await open(page, connect, path);
+    // Until the incident has loaded, its heading is the loading message.
+    if (name === "incident") await expect(page.locator("h1[data-title]")).toBeVisible();
     const stale = page.getByText(words);
     const heading = page.getByRole("heading", { level: 1 });
     const title = (await heading.textContent())!;
