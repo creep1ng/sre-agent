@@ -159,5 +159,8 @@ fail on stacked PRs. To insert a PR in the middle of a stack, run `gh stack unst
 `gh pr edit --base`, then `gh stack link --base main <PRs bottom to top>`. No status check is
 configured as required on `main`, so confirm that CI is green yourself before merging.
 
+To read or follow many PRs, run `scripts/pr_status.py 1099-1134 1136` instead of a `gh pr view` loop:
+it reads up to 50 PRs in one request, and `--wait` returns when CI has settled on every open one.
+
 For staged rollout, see [governance rollout](governance-rollout.md). For CI control ownership and
 non-blocking diagnostic proposals, see [CI control inventory](ci-controls.md).
