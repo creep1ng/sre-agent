@@ -133,6 +133,12 @@ incidents, runs, decisions, events, snapshots, correlated text context, and tran
 caller-owned async session; incident repositories run behind their own unit-of-work boundary. The
 transaction owner decides when state and protected audit evidence commit.
 
+Authentication verifies the key with scrypt in a pool of two threads, off the event loop. When the
+caller has no transaction open, it returns its connection before it waits for a thread, and it
+reads the credential and its principal again before it accepts the key.
+`scripts/credential_changes_e2e.py` checks against a running API that a revocation, rotation,
+expiry or inactivation applies to the next request, also under load.
+
 The application startup path only constructs the session provider. It does not create, migrate,
 or seed schema. Operators own the lifecycle explicitly:
 
