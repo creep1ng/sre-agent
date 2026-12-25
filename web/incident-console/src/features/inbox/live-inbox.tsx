@@ -146,7 +146,8 @@ export function LiveInbox() {
   const now = useNow();
   const token = useLive((state) => state.token);
   const alerts = useLive((state) => state.alerts);
-  const { phase, incidents, changes, proposals } = useInboxData();
+  const alertsStale = useLive((state) => state.stale);
+  const { phase, stale, incidents, changes, proposals } = useInboxData();
   const [connectOpen, setConnectOpen] = useState(false);
   useEffect(() => watchInbox(), []);
   const seen = lastSeenOnce();
@@ -172,6 +173,7 @@ export function LiveInbox() {
 
   return (
     <div className="mx-auto flex max-w-5xl flex-col px-4 py-10 sm:px-14 sm:py-14">
+      {(stale || alertsStale) && <p className="mb-4 font-mono text-[13px] text-[var(--danger)]">{t("stale")}</p>}
       <h1 className="mb-10 font-display text-4xl font-light tracking-[-.02em] sm:text-5xl">
         {decisions.length === 0 ? (
           t("headline.none")

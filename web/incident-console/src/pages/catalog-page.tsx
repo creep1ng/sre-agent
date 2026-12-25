@@ -9,6 +9,7 @@ import { useT } from "@/i18n";
 import { incidentApi, type ActionCatalog, type CatalogOperation } from "@/lib/incident-api";
 import { useLive } from "@/lib/live";
 import { appMode } from "@/lib/mode";
+import { retryDelay } from "@/lib/read";
 
 const POLL_MS = 15_000;
 
@@ -50,12 +51,14 @@ function useCatalog() {
     const abort = new AbortController();
     let timer: number | undefined;
     async function poll() {
-      const result = await incidentApi.catalog(token!, abort.signal).catch(() => null);
-      if (abort.signal.aborted || !result) return;
+      const started = performance.now();
+      const result = await incidentApi.catalog(token!, abort.signal).catch(() => ({ kind: "transient" as const }));
+      if (abort.signal.aborted) return;
       if (result.kind === "ok") setState({ phase: "ready", stale: false, catalog: result.body });
       else if (result.kind === "auth" || result.kind === "forbidden") setState({ phase: result.kind, stale: false, catalog: null });
       else setState((s) => (s.catalog ? { ...s, stale: true } : { phase: "error", stale: false, catalog: null }));
-      if (result.kind !== "auth") timer = window.setTimeout(() => void poll(), POLL_MS);
+      const wait = result.kind === "transient" ? retryDelay(started, POLL_MS) : POLL_MS;
+      if (result.kind !== "auth") timer = window.setTimeout(() => void poll(), wait);
     }
     void poll();
     return () => {

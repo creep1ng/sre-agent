@@ -26,4 +26,5 @@ export default {
   "state.error": "We could not read your inbox. It retries on its own.",
   "state.loading": "Reading your inbox…",
   "state.action": "Connect API",
+  stale: "No connection to the API",
 } satisfies Messages<typeof inbox>;
