@@ -8,6 +8,7 @@ ARG SRE_AGENT_BUILD_REVISION=""
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy \
     VIRTUAL_ENV=/app/.venv \
     PATH="/app/.venv/bin:${PATH}" \
     SRE_AGENT_APPLICATION_VERSION=${SRE_AGENT_APPLICATION_VERSION} \
@@ -16,24 +17,29 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
-COPY alembic.ini ./
-COPY migrations ./migrations
-COPY src ./src
 
 # uv is build-only. The runtime stage receives only the locked virtual
 # environment and application sources, never the quality-tool dependency group.
+# Every stage installs the locked dependencies before it copies the sources, so
+# an edit under src/ or migrations/ reuses those layers and reinstalls only the project.
+# The cache mount keeps uv's downloads between builds and out of the image.
 ARG UV_VERSION=0.8.14
-RUN pip install --no-cache-dir "uv==${UV_VERSION}" \
-    && uv sync --locked --no-dev
+RUN --mount=type=cache,target=/root/.cache/uv pip install --no-cache-dir "uv==${UV_VERSION}" \
+    && uv sync --locked --no-dev --no-install-project
 
 FROM base AS runtime-dependencies
 
 FROM runtime-dependencies AS checks
 
-RUN apt-get update \
+RUN --mount=type=cache,target=/root/.cache/uv apt-get update \
     && apt-get install --no-install-recommends -y git shellcheck \
     && rm -rf /var/lib/apt/lists/* \
-    && uv sync --locked --extra dev
+    && uv sync --locked --extra dev --no-install-project
+
+COPY alembic.ini ./
+COPY migrations ./migrations
+COPY src ./src
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --extra dev
 
 COPY tests ./tests
 COPY demo ./demo
@@ -57,6 +63,7 @@ COPY --from=runtime-dependencies /app/.venv /app/.venv
 COPY alembic.ini ./
 COPY migrations ./migrations
 COPY src ./src
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev
 COPY agent/workflows ./agent/workflows
 # The deploy-executor runs from this image too (compose.yaml overrides the command) and owns
 # its idempotency journal volume as the unprivileged runtime user.
