@@ -35,8 +35,12 @@ is a root-level `*.md` file, and no file outside `docs/` and `*.md` names that p
 example, `tests/test_mcp_overlay.py` reads `docs/governed-grafana-mcp-demo.md`, so a change to
 that runbook runs the full path. A documentation-only pull request skips every build and test
 job, and the gate then requires each of them to be `skipped` and `changes` to be `success`.
-Pushes to `main` and scheduled runs never skip, so they still run the full path after a
-documentation-only merge.
+Pushes to `main` never skip, so they still run the full path after a documentation-only merge.
+
+A scheduled run skips the same way when the previous scheduled run already passed on the same
+commit. It runs the full path when `main` has moved, when the previous scheduled run did not pass,
+when the lookup fails, and every Monday, so a change outside the repository still shows within a
+week.
 
 `contracts` also runs only when a pull request changes a contract input: `schemas/`, the
 harness image (`docker/harness*`), `compose.yaml` or this workflow. The harness container
