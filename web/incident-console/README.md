@@ -212,7 +212,8 @@ In live mode `/app/incidentes/:id` reads the real API (`src/lib/live-incident.ts
 RC-1): the hypothesis as prose whose underlined claims open their evidence and jump to their
 timeline step, one chronological timeline, the agent's live status and the proposal card, whose
 «Aprobar» and «Rechazar» send the governed `approve_mitigation` / `reject_mitigation` command.
-Copy lives in the `incident` namespace (`src/i18n/{es,en}/incident.ts`).
+Copy lives in the `incident` namespace (`src/i18n/{es,en}/incident.ts`). A poll reads the incident,
+then only the runs whose `version` or `updated_at` moved in its summary, up to four at a time.
 
 Once decided, the proposal leaves amber and becomes «Decisiones tomadas»: each decision with
 what, who and when. The meta row's clock is the newest event of the incident or its runs. After
