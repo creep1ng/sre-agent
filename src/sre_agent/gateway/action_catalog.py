@@ -28,6 +28,19 @@ from sre_agent.investigator.contract import ProposedOperation
 AUDIT_WINDOW, RUN_WINDOW, EXECUTIONS_SHOWN = 50, 200, 5
 CATALOG = read_operation("GET", "/v1/action-catalog")
 OUTCOMES = {"success": "succeeded", "denied": "refused", "error": "failed"}
+# The approval of each (run, attempt time) pair, by its ordinal from 1: the run's earliest approval
+# decision at or after the attempt, since the decision is recorded once the attempt is answered.
+APPROVALS = text("""SELECT attempt.ordinal, decision.document, principals.display_name
+    FROM unnest(CAST(:runs AS text[]), CAST(:times AS timestamptz[]))
+      WITH ORDINALITY AS attempt (run_id, attempted_at, ordinal)
+    CROSS JOIN LATERAL (
+      SELECT document FROM incident.decisions
+      WHERE run_id = attempt.run_id AND document->>'decision_point' = 'mitigation_approval'
+        AND decided_at >= attempt.attempted_at
+      ORDER BY decided_at LIMIT 1
+    ) AS decision
+    LEFT JOIN principals
+      ON principals.principal_id = decision.document->'actor_reference'->>'principal_id'""")
 
 
 class ActionCatalogService(IncidentQueryService):
@@ -172,39 +185,35 @@ class ActionCatalogService(IncidentQueryService):
                 {"limit": RUN_WINDOW},
             )
             runs = {digest("run_id", run_id): (run_id, incident) for run_id, incident in recent}
+            matched = []  # The attempts of a recent run: only these can name an approver.
             for event in events:
                 key = operations.get(event["operation"])
                 if key is None:
                     continue
                 run_id, incident_id = runs.get(event["run"], (None, None))
-                approver = None
+                execution = {
+                    "occurred_at": utc_iso(event["occurred_at"]),
+                    "outcome": OUTCOMES[event["outcome"]],
+                    "reason_code": event["reason_code"],
+                    "incident_id": incident_id,
+                    "approved_by": None,
+                }
+                executions.setdefault(key, []).append(execution)
                 if run_id is not None:
-                    # The approval's decision is recorded once the attempt is answered.
-                    document = await session.scalar(
-                        text(
-                            "SELECT document FROM incident.decisions WHERE run_id=:run"
-                            " AND document->>'decision_point'='mitigation_approval'"
-                            " AND decided_at >= :at ORDER BY decided_at LIMIT 1"
-                        ),
-                        {"run": run_id, "at": event["occurred_at"]},
-                    )
+                    matched.append((execution, run_id, event["occurred_at"]))
+            if matched:
+                approvals = await session.execute(
+                    APPROVALS,
+                    {"runs": [run for _, run, _ in matched], "times": [at for _, _, at in matched]},
+                )
+                for ordinal, document, principal_name in approvals:
                     reference = actor_reference(document)
                     if reference is not None:
                         # The console sends no display name: the principal's own is the fallback.
-                        name = reference.get("display_name") or await session.scalar(
-                            text("SELECT display_name FROM principals WHERE principal_id=:id"),
-                            {"id": reference["principal_id"]},
-                        )
-                        approver = {"principal_id": reference["principal_id"], "display_name": name}
-                executions.setdefault(key, []).append(
-                    {
-                        "occurred_at": utc_iso(event["occurred_at"]),
-                        "outcome": OUTCOMES[event["outcome"]],
-                        "reason_code": event["reason_code"],
-                        "incident_id": incident_id,
-                        "approved_by": approver,
-                    }
-                )
+                        matched[ordinal - 1][0]["approved_by"] = {
+                            "principal_id": reference["principal_id"],
+                            "display_name": reference.get("display_name") or principal_name,
+                        }
         return executions
 
 
