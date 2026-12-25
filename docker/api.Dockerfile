@@ -2,23 +2,24 @@
 # recognition and the digest for repeatable builds.
 FROM python:3.12-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea AS base
 
+# The base image ships its standard library without bytecode and the containers never write any, so
+# every process (each health check, each server a test starts) compiled all it imports. Compile it
+# once in the image: here the standard library, below src and, through uv, the dependencies.
+# checked-hash compares the source's content, so an edited source is recompiled.
+RUN python -m compileall -q --invalidation-mode checked-hash -x site-packages /usr/local/lib/python3.12
+
 ARG SRE_AGENT_APPLICATION_VERSION=""
 ARG SRE_AGENT_CONTRACT_VERSION=""
 ARG SRE_AGENT_BUILD_REVISION=""
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    UV_COMPILE_BYTECODE=1 \
     VIRTUAL_ENV=/app/.venv \
     PATH="/app/.venv/bin:${PATH}" \
     SRE_AGENT_APPLICATION_VERSION=${SRE_AGENT_APPLICATION_VERSION} \
     SRE_AGENT_CONTRACT_VERSION=${SRE_AGENT_CONTRACT_VERSION} \
     SRE_AGENT_BUILD_REVISION=${SRE_AGENT_BUILD_REVISION}
-
-# The base image ships its standard library without bytecode and the containers never write any, so
-# every process (each health check, each server a test starts) compiled all it imports. Compile it
-# once here. checked-hash: a source that changes later is recompiled, never served stale.
-ENV UV_COMPILE_BYTECODE=1
-RUN python -m compileall -q --invalidation-mode checked-hash -x site-packages /usr/local/lib/python3.12
 
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
