@@ -12,7 +12,15 @@ const RETRY_MS = 1_000;
  */
 export function readSignal(signal?: AbortSignal): AbortSignal {
   const timeout = AbortSignal.timeout(READ_TIMEOUT_MS);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+  if (!signal) return timeout;
+  // AbortSignal.any() needs Safari 17.4 or Chrome 116, newer than the rest of the console does.
+  const read = new AbortController();
+  for (const source of [signal, timeout]) {
+    if (source.aborted) read.abort(source.reason);
+    // The timeout always ends the read's signal, which takes both listeners off.
+    source.addEventListener("abort", () => read.abort(source.reason), { signal: read.signal });
+  }
+  return read.signal;
 }
 
 /**
