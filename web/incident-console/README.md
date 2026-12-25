@@ -21,7 +21,8 @@ to the API in its own follow-up PR, using the map below.
   Web Storage, logs or telemetry, and a reload clears it. The dialog is the only way in: there is
   no fixture or test hook that injects a token.
 - **Polling.** The first request runs when the key is connected; the next one starts 15 s after
-  each answer finishes. A 503 `Retry-After` is honored.
+  each answer finishes. A 503 `Retry-After` is honored. A hidden tab keeps only this read, whose
+  alerts its title counts; the rest of the inbox is read again as soon as the tab is shown.
 - **Failures.** A transient failure keeps the last list and shows a retry banner. An invalid key
   (401) clears the list and stops polling until another key is connected; a missing `alert.read`
   grant (403) clears the list but keeps polling, because grants can change while the tab is open.

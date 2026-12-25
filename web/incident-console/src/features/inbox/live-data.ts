@@ -99,9 +99,11 @@ async function proposal(incident: InboxIncident, token: string, signal: AbortSig
 
 let controller: AbortController | null = null;
 let timer: number | undefined;
+let paused = false; // A hidden tab stops asking until it shows again.
 
 async function poll(token: string) {
   controller?.abort();
+  paused = false;
   const current = (controller = new AbortController());
   const started = performance.now();
   let failed = false;
@@ -132,10 +134,15 @@ async function poll(token: string) {
   } catch {
     return;
   }
-  if (controller === current) timer = window.setTimeout(() => void poll(token), failed ? retryDelay(started, POLL_MS) : POLL_MS);
+  if (controller !== current) return;
+  paused = document.visibilityState === "hidden";
+  if (!paused) timer = window.setTimeout(() => void poll(token), failed ? retryDelay(started, POLL_MS) : POLL_MS);
 }
 
-/** Polls the inbox reads for the connected credential until stopped; returns the stop function. */
+/**
+ * Polls the inbox reads for the connected credential until stopped; returns the stop function. A
+ * hidden tab only keeps the alerts that its title counts, which `live.ts` reads.
+ */
 export function watchInbox(): () => void {
   const restart = (token: string | null) => {
     stop();
@@ -148,12 +155,19 @@ export function watchInbox(): () => void {
     window.clearTimeout(timer);
     controller?.abort();
     controller = null;
+    paused = false;
   };
+  const resume = () => {
+    const { token } = useLive.getState();
+    if (paused && token && document.visibilityState === "visible") void poll(token);
+  };
+  document.addEventListener("visibilitychange", resume);
   restart(useLive.getState().token);
   const unsubscribe = useLive.subscribe((state, previous) => {
     if (state.token !== previous.token) restart(state.token);
   });
   return () => {
+    document.removeEventListener("visibilitychange", resume);
     unsubscribe();
     stop();
   };

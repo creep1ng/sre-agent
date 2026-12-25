@@ -14,7 +14,9 @@ import { expect, request, test, type Page } from "@playwright/test";
  * 6. a link does not open its incident;
  * 7. after a read that never gets an answer the inbox or the incident page stops asking, says
  *    nothing about it, blanks what it showed, or takes a whole poll interval to be fresh again;
- * 8. a poll of an incident where nothing happened reads its runs again.
+ * 8. a poll of an incident where nothing happened reads its runs again;
+ * 9. a hidden inbox keeps asking for more than the alerts its tab title counts, or is not read
+ *    again as soon as it is shown.
  */
 const STAMP = process.env.INBOX_STAMP ?? "";
 const KEY = process.env.DEMO_HUMAN_API_KEY ?? "";
@@ -172,6 +174,35 @@ test("a poll of an incident where nothing happened reads no run again", async ({
     await last;
     expect(asked.filter((path) => path.startsWith("/api/v1/incidents")), `${poll} poll`).toEqual([`/api/v1/incidents/${PENDING}`]);
   }
+});
+
+test("a hidden inbox asks only for the alerts of its title, and is read again when shown", async ({ page }) => {
+  // A headless page is never hidden, so the test says it is, as the browser would.
+  const show = (state: "hidden" | "visible") =>
+    page.evaluate((value) => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => value });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, state);
+  await page.clock.install();
+  const asked = askedBy(page);
+  await open(page);
+  await expect(page.locator("article[data-decision]")).toContainText("Turn the paymentFailure feature flag off.");
+  await show("hidden");
+  // The poll already scheduled still runs; the proposal's words are its last read.
+  const last = page.waitForResponse(to("/context"));
+  await page.clock.fastForward(16_000);
+  await last;
+  asked.length = 0;
+  for (let poll = 0; poll < 3; poll++) {
+    const alerts = page.waitForResponse(to("/api/v1/alerts"));
+    await page.clock.fastForward(16_000);
+    await alerts;
+  }
+  expect(new Set(asked)).toEqual(new Set(["/api/v1/alerts"]));
+  const fresh = page.waitForResponse(to("/context"), { timeout: 5_000 });
+  await show("visible");
+  await fresh;
+  await expect(page.locator("article[data-decision]")).toContainText("Turn the paymentFailure feature flag off.");
 });
 
 test("once the decision is taken, nothing waits and nothing is amber", async ({ page }) => {
