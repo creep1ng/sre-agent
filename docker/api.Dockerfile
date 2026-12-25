@@ -14,6 +14,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SRE_AGENT_CONTRACT_VERSION=${SRE_AGENT_CONTRACT_VERSION} \
     SRE_AGENT_BUILD_REVISION=${SRE_AGENT_BUILD_REVISION}
 
+# The base image ships its standard library without bytecode and the containers never write any, so
+# every process (each health check, each server a test starts) compiled all it imports. Compile it
+# once here. checked-hash: a source that changes later is recompiled, never served stale.
+ENV UV_COMPILE_BYTECODE=1
+RUN python -m compileall -q --invalidation-mode checked-hash -x site-packages /usr/local/lib/python3.12
+
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
 COPY alembic.ini ./
@@ -24,7 +30,8 @@ COPY src ./src
 # environment and application sources, never the quality-tool dependency group.
 ARG UV_VERSION=0.8.14
 RUN pip install --no-cache-dir "uv==${UV_VERSION}" \
-    && uv sync --locked --no-dev
+    && uv sync --locked --no-dev \
+    && python -m compileall -q --invalidation-mode checked-hash src
 
 FROM base AS runtime-dependencies
 
