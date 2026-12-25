@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { incidentApi, type Alert, type ApiResult, type ChangeEvent, type IncidentDetail, type Postmortem, type Reasoning, type RunEvent, type RunState } from "./incident-api";
 import { useLive } from "./live";
+import { retryDelay } from "./read";
 
 /** While the agent works the page asks every few seconds; otherwise it only keeps fresh. */
 const WORKING_POLL_MS = 2_500;
@@ -92,7 +93,9 @@ export function useLiveIncident(incidentId: string | undefined) {
     let reasoned = ""; // The events the reasoning on screen was read with.
 
     async function poll(): Promise<RunState[] | null> {
+      const started = performance.now();
       let busy = false;
+      let failed = false;
       let runs: RunState[] | null = null;
       window.clearTimeout(timer);
       controller.current?.abort();
@@ -154,8 +157,10 @@ export function useLiveIncident(incidentId: string | undefined) {
         busy = investigating(current) || (DRAFTED.has(detail.state) && detail.state !== "closed" && !postmortem);
         setState((s) => ({ ...s, phase: "ready", stale: false, detail, runs: current, events, reasoning, changes, alerts, postmortem }));
       } catch (error) {
-        // An aborted poll was replaced by another one, which keeps the only loop.
-        if (!alive || signal.aborted || (error as { name?: string }).name === "AbortError") return null;
+        // An aborted poll was replaced by another one, which keeps the only loop. A read that
+        // timed out leaves this signal alone and ends the poll: the next ones would wait as long.
+        if (!alive || signal.aborted) return null;
+        failed = true;
         const phase = error instanceof Stop ? error.phase : "error";
         // A failed read keeps what is on screen; a rejected credential or a lost grant does not.
         setState((current) =>
@@ -165,8 +170,8 @@ export function useLiveIncident(incidentId: string | undefined) {
       }
       if (!alive || signal.aborted) return null;
       paused = document.visibilityState === "hidden";
-      const fast = busy || stateRef.current.starting;
-      if (!paused) timer = window.setTimeout(() => void poll(), fast ? WORKING_POLL_MS : IDLE_POLL_MS);
+      const every = busy || stateRef.current.starting ? WORKING_POLL_MS : IDLE_POLL_MS;
+      if (!paused) timer = window.setTimeout(() => void poll(), failed ? retryDelay(started, every) : every);
       return runs;
     }
 

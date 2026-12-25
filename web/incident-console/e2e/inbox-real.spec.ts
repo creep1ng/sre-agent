@@ -11,7 +11,9 @@ import { expect, request, test, type Page } from "@playwright/test";
  * 3. a section shows without data, or explains why it is empty;
  * 4. the recovered incident or last night's events are missing, out of order, or invented;
  * 5. the inbox breaks in the light theme or in English;
- * 6. a link does not open its incident.
+ * 6. a link does not open its incident;
+ * 7. after a read that never gets an answer the inbox or the incident page stops asking, says
+ *    nothing about it, blanks what it showed, or takes a whole poll interval to be fresh again.
  */
 const STAMP = process.env.INBOX_STAMP ?? "";
 const KEY = process.env.DEMO_HUMAN_API_KEY ?? "";
@@ -24,8 +26,8 @@ test.skip(process.env.INBOX_REAL !== "1" || !STAMP || !KEY, "run through e2e/run
 test.use({ video: "off" });
 test.describe.configure({ mode: "serial" });
 
-async function open(page: Page, action = "Conectar API") {
-  await page.goto("./");
+async function open(page: Page, action = "Conectar API", path = "./") {
+  await page.goto(path);
   await page.getByRole("button", { name: action }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("Clave de API").fill(KEY);
@@ -114,6 +116,33 @@ test("each item opens its incident", async ({ page }) => {
   await page.goBack();
   await page.locator(`a[href$="/incidentes/${RECOVERED}"]`).first().click();
   await expect(page).toHaveURL(new RegExp(`/app/incidentes/${RECOVERED}$`));
+});
+
+test("a lost answer is said, and the page is fresh soon after the API answers again", async ({ browser }) => {
+  const pages = [
+    { name: "inbox", path: "./" },
+    { name: "incident", path: `./incidentes/${PENDING}` },
+  ].flatMap((target) => [
+    { ...target, locale: "es-CO", scheme: "dark", width: 1280, connect: "Conectar API", words: "Sin conexión con la API" },
+    { ...target, locale: "en-US", scheme: "light", width: 390, connect: "Connect API", words: "No connection to the API" },
+  ] as const);
+  await Promise.all(pages.map(async ({ name, path, locale, scheme, width, connect, words }) => {
+    const page = await browser.newPage({ locale, colorScheme: scheme, viewport: { width, height: 900 } });
+    await open(page, connect, path);
+    const stale = page.getByText(words);
+    const heading = page.getByRole("heading", { level: 1 });
+    const title = (await heading.textContent())!;
+    await expect(stale).toHaveCount(0);
+    // Every read is accepted and never answered, as by an API that hangs behind the proxy.
+    await page.route("**/api/v1/**", () => undefined);
+    await expect(stale).toBeVisible({ timeout: 45_000 });
+    await expect(heading).toHaveText(title);
+    await page.screenshot({ path: `${SHOTS}/stale-${name}-${scheme}-${width}.png` });
+    // The console has one read in flight at most 20 s old; a poll interval on top of it is a failure.
+    await page.unroute("**/api/v1/**");
+    await expect(stale).toHaveCount(0, { timeout: 30_000 });
+    await page.close();
+  }));
 });
 
 test("once the decision is taken, nothing waits and nothing is amber", async ({ page }) => {
