@@ -27,6 +27,7 @@ from sre_agent.governance.dto import (
 )
 from sre_agent.governance.resources import CATALOG_TYPES
 from sre_agent.persistence.api_keys import (
+    VERIFIED_KEYS,
     api_key_prefix,
     candidate_prefixes,
     generate_api_key,
@@ -149,6 +150,16 @@ class IssuedAPIKey:
     secret_revealed: bool = True
 
 
+def _context(
+    credential: CredentialRow, principal: PrincipalRow, authenticated_at: datetime
+) -> PrincipalContext:
+    return PrincipalContext(
+        principal=project_principal(principal),
+        credential_id=credential.credential_id,
+        authenticated_at=authenticated_at,
+    )
+
+
 class CredentialRepository:
     ISSUANCE_ATTEMPTS = 5
 
@@ -204,14 +215,18 @@ class CredentialRepository:
     ) -> PrincipalContext | None:
         """Resolve a valid credential while preserving Principal status for authorization.
 
-        The key is verified in a thread, and under load the request waits for one. It holds no
-        connection meanwhile (unless the caller opened the transaction), and the rows are read
-        again before the key is accepted, so a revocation, rotation, expiry or inactivation
-        committed during the wait applies to it.
+        A key this process has verified before is accepted on the rows just read. Any other key is
+        verified in a thread, and under load the request waits for one. It holds no connection
+        meanwhile (unless the caller opened the transaction), and the rows are read again before
+        the key is accepted, so a revocation, rotation, expiry or inactivation committed during
+        the wait applies to it.
         """
         authenticated_at = now or datetime.now(UTC)
         release = not self._session.in_transaction()
         rows = await self._usable(now, CredentialRow.prefix.in_(candidate_prefixes(key)))
+        for credential, principal in rows:
+            if VERIFIED_KEYS.matches(credential.credential_id, credential.key_hash, key):
+                return _context(credential, principal, authenticated_at)
         stored = [(credential.credential_id, credential.key_hash) for credential, _ in rows]
         if release:
             await self._session.commit()
@@ -220,11 +235,8 @@ class CredentialRepository:
                 for credential, principal in await self._usable(
                     now, CredentialRow.credential_id == credential_id
                 ):
-                    return PrincipalContext(
-                        principal=project_principal(principal),
-                        credential_id=credential.credential_id,
-                        authenticated_at=authenticated_at,
-                    )
+                    VERIFIED_KEYS.remember(credential_id, key_hash, key)
+                    return _context(credential, principal, authenticated_at)
         return None
 
     async def _usable(
