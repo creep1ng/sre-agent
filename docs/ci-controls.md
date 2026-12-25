@@ -29,18 +29,18 @@ that `checks-image` ran, and `compose-smoke` runs the contract harness on the co
 without rerunning `tests/test_responses.py`, which belongs to `unit`. The `issue-14-harness`
 Compose service stays for running those tests alone on a workstation.
 
-The one exception is a documentation-only pull request. The `changes` job runs first and
-classifies the pull request as documentation-only when every changed path is under `docs/` or
+There are two exceptions. The first is a documentation-only pull request. The `changes` job runs
+first and classifies the pull request as documentation-only when every changed path is under `docs/` or
 is a root-level `*.md` file, and no file outside `docs/` and `*.md` names that path. For
 example, `tests/test_mcp_overlay.py` reads `docs/governed-grafana-mcp-demo.md`, so a change to
 that runbook runs the full path. A documentation-only pull request skips every build and test
 job, and the gate then requires each of them to be `skipped` and `changes` to be `success`.
 Pushes to `main` never skip, so they still run the full path after a documentation-only merge.
 
-A scheduled run skips the same way when the previous scheduled run already passed on the same
-commit. It runs the full path when `main` has moved, when the previous scheduled run did not pass,
-when the lookup fails, and every Monday, so a change outside the repository still shows within a
-week.
+The second is a scheduled run: it skips the same way when the previous scheduled run already
+passed on the same commit. It runs the full path when `main` has moved, when the previous
+scheduled run did not pass, when the lookup fails, on a re-run, and every Monday, so a change
+outside the repository still shows within a week.
 
 `contracts` also runs only when a pull request changes a contract input: `schemas/`, the
 harness image (`docker/harness*`), `compose.yaml` or this workflow. The harness container
@@ -58,8 +58,8 @@ pinned digest. A step before the harness also fails when the change edits or rem
 the base commit already pinned, so a release cannot be rewritten together with its lock entry.
 That step reads the base lock from `HEAD^1`: the base of a pull request's merge commit, or the
 previous commit for a push to `main`, which receives one merge or squash per push. Only a base
-without a lock counts as empty; any other git error fails the step. The nightly schedule, and a
-pull request that changes `schemas/tooling/` or the harness image (`docker/harness*`), still
+without a lock counts as empty; any other git error fails the step. A scheduled run that does not
+skip, and a pull request that changes `schemas/tooling/` or the harness image (`docker/harness*`), still
 revalidate every release in full (`validate:releases`), because a tooling change can break an
 old release. Publishing a release adds its digest with
 `npm --prefix schemas/tooling run lock:releases`, which validates the unpinned releases in full
