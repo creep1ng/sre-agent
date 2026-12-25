@@ -27,7 +27,13 @@ Give each Codex task its own Compose project and host ports. The identity comes 
    scripts/worktree-compose --profile harness run --rm harness
    ```
 
-5. Before archiving or deleting the Codex task/worktree, remove its containers and volumes:
+5. Run the full Python suite in parallel shards, each with its own database:
+
+   ```bash
+   scripts/run_tests_sharded.sh
+   ```
+
+6. Before archiving or deleting the Codex task/worktree, remove its containers and volumes:
 
    ```bash
    scripts/worktree-compose down -v --remove-orphans
