@@ -2,12 +2,19 @@
 # recognition and the digest for repeatable builds.
 FROM python:3.12-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea AS base
 
+# The base image ships its standard library without bytecode and the containers never write any, so
+# every process (each health check, each server a test starts) compiled all it imports. Compile it
+# once in the image: here the standard library, below src and, through uv, the dependencies.
+# checked-hash compares the source's content, so an edited source is recompiled.
+RUN python -m compileall -q --invalidation-mode checked-hash -x site-packages /usr/local/lib/python3.12
+
 ARG SRE_AGENT_APPLICATION_VERSION=""
 ARG SRE_AGENT_CONTRACT_VERSION=""
 ARG SRE_AGENT_BUILD_REVISION=""
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     VIRTUAL_ENV=/app/.venv \
     PATH="/app/.venv/bin:${PATH}" \
@@ -39,7 +46,8 @@ RUN --mount=type=cache,target=/root/.cache/uv apt-get update \
 COPY alembic.ini ./
 COPY migrations ./migrations
 COPY src ./src
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --extra dev
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --extra dev \
+    && python -m compileall -q --invalidation-mode checked-hash src
 
 COPY tests ./tests
 COPY demo ./demo
@@ -63,7 +71,8 @@ COPY --from=runtime-dependencies /app/.venv /app/.venv
 COPY alembic.ini ./
 COPY migrations ./migrations
 COPY src ./src
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev \
+    && python -m compileall -q --invalidation-mode checked-hash src
 COPY agent/workflows ./agent/workflows
 # The deploy-executor runs from this image too (compose.yaml overrides the command) and owns
 # its idempotency journal volume as the unprivileged runtime user.
