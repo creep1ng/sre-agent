@@ -681,7 +681,7 @@ test.describe("incidente RC-2 contra la API real", () => {
     await expect(step).toContainText("Verificación · la señal no se recuperó", { timeout: 30_000 });
     await expect(step).toContainText("Tú · La verificación falló; se vuelve a investigar");
     await expect(step).toContainText(
-      "No se cumplió lo esperado: Las llamadas con error de checkout vuelven a cero. El incidente vuelve a investigación; Midnight investiga de nuevo cuando se lo pidas.",
+      "No se cumplió lo esperado: Las llamadas con error de checkout vuelven a cero. El incidente vuelve a investigación y Midnight investiga de nuevo por su cuenta.",
     );
     expect((await read(`/incidents/${incident}`)).state).toBe("investigating");
     await expect(page.getByRole("button", { name: "Reintentar la investigación" })).toBeVisible();
@@ -694,7 +694,7 @@ test.describe("incidente RC-2 contra la API real", () => {
     await open(english, incident, "en");
     const stepEn = english.locator("#step-verification");
     await expect(stepEn).toContainText("Verification · the signal did not recover");
-    await expect(stepEn).toContainText("Not met: Las llamadas con error de checkout vuelven a cero. The incident is back under investigation; Midnight investigates again when you ask it to.");
+    await expect(stepEn).toContainText("Not met: Las llamadas con error de checkout vuelven a cero. The incident is back under investigation, and Midnight investigates again on its own.");
     await stepEn.scrollIntoViewIfNeeded();
     await capture(english, "verificacion-fallida-en-390", stepEn);
   });

@@ -53,7 +53,7 @@ async function expectDecisionFirstInAmber(page: Page) {
   const decision = page.locator("article[data-decision]");
   await expect(decision).toHaveCount(1);
   await expect(decision).toContainText("paymentservice");
-  await expect(decision).toContainText("Elevated error rate on paymentservice.");
+  await expect(decision).toContainText("Elevated error rate on paymentservice");
   await expect(decision).toContainText("Turn the paymentFailure feature flag off.");
   // The decision comes before every other section.
   expect(await page.evaluate(() => document.querySelector("article[data-decision], main section")?.tagName)).toBe("ARTICLE");
