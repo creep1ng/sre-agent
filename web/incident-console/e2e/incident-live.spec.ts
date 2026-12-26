@@ -684,7 +684,9 @@ test.describe("incidente RC-2 contra la API real", () => {
       "No se cumplió lo esperado: Las llamadas con error de checkout vuelven a cero. El incidente vuelve a investigación y Midnight investiga de nuevo por su cuenta.",
     );
     expect((await read(`/incidents/${incident}`)).state).toBe("investigating");
-    await expect(page.getByRole("button", { name: "Reintentar la investigación" })).toBeVisible();
+    // The agent starts again on its own, so nothing is left to retry. An idle page can take 15 s to read that.
+    await expect(page.getByText("Midnight investiga de nuevo por su cuenta (intento 1 de 2).")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole("button", { name: "Reintentar la investigación" })).toHaveCount(0);
     await noTechnicalIds(page);
     await step.scrollIntoViewIfNeeded();
     await capture(page, "verificacion-fallida-es", step);
