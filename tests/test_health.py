@@ -25,7 +25,7 @@ def test_readiness_requires_current_migration_head() -> None:
 def test_readiness_accepts_database_at_current_migration_head() -> None:
     with psycopg.connect(DATABASE_URL) as connection:
         version = connection.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-    assert version == "20261225_01"
+    assert version == "20261225_02"
 
     client = TestClient(
         create_application(

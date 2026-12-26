@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from pydantic import ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import Text, literal, literal_column, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,6 +34,8 @@ from sre_agent.persistence.api_keys import (
     verify_api_key,
 )
 from sre_agent.persistence.models import (
+    AUDIT_INCIDENT_DIGEST,
+    AUDIT_REQUEST_ID,
     AuditEventRow,
     CredentialRow,
     GrantRow,
@@ -1137,7 +1139,11 @@ class AuditRepository:
             statement = statement.where(AuditEventRow.occurred_at < end)
         if request_id is not None:
             statement = statement.where(
-                AuditEventRow.correlation["request_id"].as_string() == request_id
+                literal_column(AUDIT_REQUEST_ID, Text) == literal(request_id)
+            )
+        if incident_digest is not None:
+            statement = statement.where(
+                literal_column(AUDIT_INCIDENT_DIGEST, Text) == literal(incident_digest)
             )
         if decision is not None:
             statement = statement.where(
@@ -1152,7 +1158,6 @@ class AuditRepository:
                 AuditEventRow.model_alias_ref["digest"].as_string() == model_alias_digest
             )
         ref_filters = (
-            ("incident_ref", incident_digest),
             ("run_ref", run_digest),
             ("task_ref", task_digest),
             ("trace_ref", trace_digest),
