@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from pydantic import ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import ColumnElement, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +31,7 @@ from sre_agent.persistence.api_keys import (
     candidate_prefixes,
     generate_api_key,
     hash_api_key,
+    off_loop,
     verify_api_key,
 )
 from sre_agent.persistence.models import (
@@ -172,7 +173,7 @@ class CredentialRepository:
                 credential_id=f"credential-{uuid4().hex}",
                 principal_id=principal_id,
                 prefix=api_key_prefix(key),
-                key_hash=hash_api_key(key),
+                key_hash=await off_loop(hash_api_key, key),
                 status="active",
                 created_at=issued_at,
                 expires_at=expires_at,
@@ -201,25 +202,48 @@ class CredentialRepository:
     async def resolve_authorization_context(
         self, key: str, *, now: datetime | None = None
     ) -> PrincipalContext | None:
-        """Resolve a valid credential while preserving Principal status for authorization."""
+        """Resolve a valid credential while preserving Principal status for authorization.
+
+        The key is verified in a thread, and under load the request waits for one. It holds no
+        connection meanwhile (unless the caller opened the transaction), and the rows are read
+        again before the key is accepted, so a revocation, rotation, expiry or inactivation
+        committed during the wait applies to it.
+        """
         authenticated_at = now or datetime.now(UTC)
-        matches = await self._session.execute(
+        release = not self._session.in_transaction()
+        rows = await self._usable(now, CredentialRow.prefix.in_(candidate_prefixes(key)))
+        stored = [(credential.credential_id, credential.key_hash) for credential, _ in rows]
+        if release:
+            await self._session.commit()
+        for credential_id, key_hash in stored:
+            if await off_loop(verify_api_key, key, key_hash):
+                for credential, principal in await self._usable(
+                    now, CredentialRow.credential_id == credential_id
+                ):
+                    return PrincipalContext(
+                        principal=project_principal(principal),
+                        credential_id=credential.credential_id,
+                        authenticated_at=authenticated_at,
+                    )
+        return None
+
+    async def _usable(
+        self, now: datetime | None, condition: ColumnElement[bool]
+    ) -> list[tuple[CredentialRow, PrincipalRow]]:
+        """The active, unexpired credentials that match, as they are stored at this moment."""
+        rows = await self._session.execute(
             select(CredentialRow, PrincipalRow)
             .join(PrincipalRow, PrincipalRow.principal_id == CredentialRow.principal_id)
-            .where(CredentialRow.prefix.in_(candidate_prefixes(key)))
+            .where(condition)
+            .execution_options(populate_existing=True)
         )
-        for credential, principal in matches:
-            if (
-                credential.status == "active"
-                and (credential.expires_at is None or credential.expires_at > authenticated_at)
-                and verify_api_key(key, credential.key_hash)
-            ):
-                return PrincipalContext(
-                    principal=project_principal(principal),
-                    credential_id=credential.credential_id,
-                    authenticated_at=authenticated_at,
-                )
-        return None
+        at = now or datetime.now(UTC)
+        return [
+            (credential, principal)
+            for credential, principal in rows
+            if credential.status == "active"
+            and (credential.expires_at is None or credential.expires_at > at)
+        ]
 
     async def revoke(
         self, credential_id: str, *, now: datetime | None = None
