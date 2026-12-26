@@ -6,7 +6,8 @@ it. Issue: #186.
 
 ## Prerequisites
 
-- Docker Engine with Compose 2.24.4 or later, **running**. The overlay uses the
+- Docker Engine 25 or later with Compose 2.24.4 or later, **running**. The health
+  checks use `start_interval`, which older engines reject. The overlay uses the
   `!reset` and `!override` tags, and every operation probes the daemon first
   and stops with a readable message if it is unreachable.
 - 4 CPUs, 4 GB of free memory, 15 GB of free disk. Observed on a reference host:
