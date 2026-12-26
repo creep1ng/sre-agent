@@ -88,13 +88,17 @@ jobs:
             printf '%s\n' "${changed}"
             # Place this pull request among the open layers of its stack. Read live, not from the
             # event: a stack may be linked after the push, and a closed layer keeps its position.
+            # Outside a stack, only a pull request to the default branch is known to stand alone.
             layer=unknown
-            if layers="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" --jq '.[] | select((.stack.position | type) == "number" and (.stack.base.ref | type) == "string") | "\(.number) \(.stack.number) \(.stack.position) \(.base.ref == .stack.base.ref)"')"; then
+            if layers="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" --jq '.[] | "\(.number) \(.stack.number) \(.stack.position) \(
+                if .stack == null then (if .base.ref == .base.repo.default_branch then "none" else "unknown" end)
+                elif (.stack.position | type) != "number" or (.stack.base.ref | type) != "string" then "unknown"
+                elif .base.ref == .stack.base.ref then "lowest" else "upper" end)"')"; then
               layer="$(awk -v pr="${PR_NUMBER}" '
-                { stack[$1] = $2; position[$1] = $3; lowest[$1] = $4 }
+                { stack[$1] = $2; position[$1] = $3; place[$1] = $4 }
                 END {
-                  if (!(pr in stack)) { print "none"; exit }
-                  if (lowest[pr] == "true") { print "lowest"; exit }
+                  if (!(pr in place)) { print "unknown"; exit }
+                  if (place[pr] != "upper") { print place[pr]; exit }
                   for (n in stack) if (stack[n] == stack[pr] && position[n] + 0 > position[pr] + 0) { print "middle"; exit }
                   print "top"
                 }' <<< "${layers}")"
