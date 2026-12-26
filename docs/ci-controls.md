@@ -42,18 +42,19 @@ passed on the same commit. It runs the full path when `main` has moved, when the
 scheduled run did not pass, when the lookup fails, on a re-run, and every Monday, so a change
 outside the repository still shows within a week.
 
-The third is a middle layer of a stack linked with `gh stack`: a pull request that is neither the
-lowest unmerged layer nor the top one. It runs `checks-image`, every `unit` shard and, for a
-contract input, `contracts`; it skips `configuration-lock`, `static-web`, `compose-smoke`,
-`production-browser`, `real-journeys` and `deploy-executor`, and the gate requires those six to be
-`skipped`. The top layer contains every layer below it and runs the full path, and so do the lowest
-layer and the push to `main`. So a fault that only those six jobs find shows at the top, not at the
-layer that added it.
+The third is a middle layer of a stack linked with `gh stack`: an open pull request that is
+neither the lowest unmerged layer nor the highest open one. It runs `checks-image`, every `unit`
+shard and, for a contract input, `contracts`; it skips `configuration-lock`, `static-web`,
+`compose-smoke`, `production-browser`, `real-journeys` and `deploy-executor`, and the gate requires
+those six to be `skipped`. The top layer contains every layer below it, so it runs those six and
+`unit` even when its own change is only documentation. A fault that only the six jobs find
+therefore shows at the top, not at the layer that added it.
 
-`changes` reads the position from the API on each run, and an error there runs the full path. A
-layer pushed before its stack was linked also runs it. A middle layer's green gate is not a full
-one, so when it becomes the top or leaves the stack without a new push, choose "Re-run all jobs".
-Landing only the lower part of a stack puts such a layer on `main`: wait for the full run there.
+`changes` reads the open layers from the API, and an error there runs the full path. A layer
+checked before its stack was linked counts as a single pull request. A middle layer's green gate
+is not a full one, so when it becomes the top or leaves the stack without a new push, choose
+"Re-run all jobs"; "Re-run failed jobs" keeps the old classification. Landing only the lower part
+of a stack puts such a layer on `main`: wait for the full run there.
 
 `contracts` also runs only when a pull request changes a contract input: `schemas/`, the
 harness image (`docker/harness*`), `compose.yaml` or this workflow. The harness container
