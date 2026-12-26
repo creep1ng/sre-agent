@@ -50,8 +50,9 @@ those six to be `skipped`. The top layer contains every layer below it, so it ru
 `unit` even when its own change is only documentation. A fault that only the six jobs find
 therefore shows at the top, not at the layer that added it.
 
-`changes` reads the open layers from the API, and an error there runs the full path. A layer
-checked before its stack was linked counts as a single pull request. A middle layer's green gate
+`changes` reads the open layers from the API. When the place is unknown, it runs the full path, even
+for documentation: after an API error, or for a pull request that targets another branch and is not
+linked in a stack yet. A middle layer's green gate
 is not a full one, so when it becomes the top or leaves the stack without a new push, choose
 "Re-run all jobs"; "Re-run failed jobs" keeps the old classification. Landing only the lower part
 of a stack puts such a layer on `main`: wait for the full run there.
