@@ -20,15 +20,19 @@ jobs:
   # all; a scheduled run does too unless the last one already passed on the same commit, and the
   # Monday run never skips, so drift outside the repository still shows within a week. The jobs after checks-image say `!cancelled()`, not `always()`: a
   # scheduled run goes on after a failure, and a run that a newer push replaced stops.
+  # A middle layer of a stack of pull requests skips the image, browser and journey jobs: the
+  # lowest unmerged layer and the top one run them all.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
       unchanged: ${{ steps.classify.outputs.unchanged }}
+      stack_middle: ${{ steps.classify.outputs.stack_middle }}
       contracts: ${{ steps.classify.outputs.contracts }}
       releases: ${{ steps.classify.outputs.releases }}
     steps:
@@ -40,9 +44,11 @@ jobs:
         id: classify
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           docs_only=false
           unchanged=false
+          stack_middle=false
           contracts=true
           releases=validate:releases:locked
           [ "${GITHUB_EVENT_NAME}" != schedule ] || releases=validate:releases
@@ -53,6 +59,10 @@ jobs:
             [ "${last}" != success ] || unchanged=true
           fi
           if [ "${GITHUB_EVENT_NAME}" = pull_request ]; then
+            # Read live, not from the event: the stack may be linked after the push, and a re-run
+            # must see the layer's position of today. An API error runs everything.
+            layer="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.base.ref as $base | .stack | . != null and .base.ref != $base and .position < .size')" || layer=unknown
+            [ "${layer}" != true ] || stack_middle=true
             # The pull_request checkout is the merge commit; its first parent is the base.
             changed="$(git diff --name-only HEAD^1 HEAD)"
             docs_only=true
@@ -81,12 +91,12 @@ jobs:
             fi
             printf '%s\n' "${changed}"
           fi
-          echo "docs_only=${docs_only} unchanged=${unchanged} contracts=${contracts} releases=${releases}"
-          printf 'docs_only=%s\nunchanged=%s\ncontracts=%s\nreleases=%s\n' "${docs_only}" "${unchanged}" "${contracts}" "${releases}" >> "${GITHUB_OUTPUT}"
+          echo "docs_only=${docs_only} unchanged=${unchanged} stack_middle=${stack_middle} contracts=${contracts} releases=${releases}"
+          printf 'docs_only=%s\nunchanged=%s\nstack_middle=%s\ncontracts=%s\nreleases=%s\n' "${docs_only}" "${unchanged}" "${stack_middle}" "${contracts}" "${releases}" >> "${GITHUB_OUTPUT}"
 
   configuration-lock:
     needs: changes
-    if: ${{ needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.unchanged != 'true' }}
+    if: ${{ needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.unchanged != 'true' && needs.changes.outputs.stack_middle != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -199,7 +209,7 @@ jobs:
 
   static-web:
     needs: [changes, checks-image]
-    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.changes.outputs.unchanged != 'true') || needs.checks-image.result == 'success') }}
+    if: ${{ !cancelled() && needs.changes.outputs.stack_middle != 'true' && ((github.event_name == 'schedule' && needs.changes.outputs.unchanged != 'true') || needs.checks-image.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -219,7 +229,7 @@ jobs:
   # run alongside unit and contracts.
   compose-smoke:
     needs: [changes, checks-image]
-    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.changes.outputs.unchanged != 'true') || needs.checks-image.result == 'success') }}
+    if: ${{ !cancelled() && needs.changes.outputs.stack_middle != 'true' && ((github.event_name == 'schedule' && needs.changes.outputs.unchanged != 'true') || needs.checks-image.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -270,7 +280,7 @@ jobs:
 
   production-browser:
     needs: [changes, checks-image]
-    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.changes.outputs.unchanged != 'true') || needs.checks-image.result == 'success') }}
+    if: ${{ !cancelled() && needs.changes.outputs.stack_middle != 'true' && ((github.event_name == 'schedule' && needs.changes.outputs.unchanged != 'true') || needs.checks-image.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -325,7 +335,7 @@ jobs:
 
   real-journeys:
     needs: [changes, checks-image]
-    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.changes.outputs.unchanged != 'true') || needs.checks-image.result == 'success') }}
+    if: ${{ !cancelled() && needs.changes.outputs.stack_middle != 'true' && ((github.event_name == 'schedule' && needs.changes.outputs.unchanged != 'true') || needs.checks-image.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -356,7 +366,7 @@ jobs:
 
   deploy-executor:
     needs: [changes, checks-image]
-    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.changes.outputs.unchanged != 'true') || needs.checks-image.result == 'success') }}
+    if: ${{ !cancelled() && needs.changes.outputs.stack_middle != 'true' && ((github.event_name == 'schedule' && needs.changes.outputs.unchanged != 'true') || needs.checks-image.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -408,6 +418,7 @@ jobs:
       CHANGES_RESULT: ${{ needs.changes.result }}
       DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
       UNCHANGED: ${{ needs.changes.outputs.unchanged }}
+      STACK_MIDDLE: ${{ needs.changes.outputs.stack_middle }}
       CONTRACTS_NEEDED: ${{ needs.changes.outputs.contracts }}
       CONFIGURATION_LOCK_RESULT: ${{ needs.configuration-lock.result }}
       CHECKS_IMAGE_RESULT: ${{ needs.checks-image.result }}
@@ -432,6 +443,7 @@ jobs:
           changes=${CHANGES_RESULT}
           docs-only=${DOCS_ONLY}
           unchanged-schedule=${UNCHANGED}
+          stack-middle=${STACK_MIDDLE}
           contracts-needed=${CONTRACTS_NEEDED}
           configuration-lock=${CONFIGURATION_LOCK_RESULT}
           checks-image=${CHECKS_IMAGE_RESULT}
@@ -477,6 +489,11 @@ jobs:
             required="${expected}"
             # A pull request that changes no contract input skips only contracts.
             if [ "${job}" = contracts ] && [ "${CONTRACTS_NEEDED}" = "false" ]; then required=skipped; fi
+            # A middle layer of a stack leaves these to the lowest unmerged layer and the top.
+            case "${STACK_MIDDLE}:${job}" in
+              true:configuration-lock|true:static-web|true:compose-smoke|true:production-browser|true:real-journeys|true:deploy-executor)
+                required=skipped ;;
+            esac
             if [ "${status}" != "${required}" ]; then
               echo "${job} ended as ${status}; quality gate requires ${required}."
               failures=1

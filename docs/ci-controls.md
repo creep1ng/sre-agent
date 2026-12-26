@@ -29,7 +29,7 @@ that `checks-image` ran, and `compose-smoke` runs the contract harness on the co
 without rerunning `tests/test_responses.py`, which belongs to `unit`. The `issue-14-harness`
 Compose service stays for running those tests alone on a workstation.
 
-There are two exceptions. The first is a documentation-only pull request. The `changes` job runs
+There are three exceptions. The first is a documentation-only pull request. The `changes` job runs
 first and classifies the pull request as documentation-only when every changed path is under `docs/` or
 is a root-level `*.md` file, and no file outside `docs/` and `*.md` names that path. For
 example, `tests/test_mcp_overlay.py` reads `docs/governed-grafana-mcp-demo.md`, so a change to
@@ -41,6 +41,19 @@ The second is a scheduled run: it skips the same way when the previous scheduled
 passed on the same commit. It runs the full path when `main` has moved, when the previous
 scheduled run did not pass, when the lookup fails, on a re-run, and every Monday, so a change
 outside the repository still shows within a week.
+
+The third is a middle layer of a stack linked with `gh stack`: a pull request that is neither the
+lowest unmerged layer nor the top one. It runs `checks-image`, every `unit` shard and, for a
+contract input, `contracts`; it skips `configuration-lock`, `static-web`, `compose-smoke`,
+`production-browser`, `real-journeys` and `deploy-executor`, and the gate requires those six to be
+`skipped`. The top layer contains every layer below it and runs the full path, and so do the lowest
+layer and the push to `main`. So a fault that only those six jobs find shows at the top, not at the
+layer that added it.
+
+`changes` reads the position from the API on each run, and an error there runs the full path. A
+layer pushed before its stack was linked also runs it. A middle layer's green gate is not a full
+one, so when it becomes the top or leaves the stack without a new push, choose "Re-run all jobs".
+Landing only the lower part of a stack puts such a layer on `main`: wait for the full run there.
 
 `contracts` also runs only when a pull request changes a contract input: `schemas/`, the
 harness image (`docker/harness*`), `compose.yaml` or this workflow. The harness container
