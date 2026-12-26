@@ -29,9 +29,10 @@ The required seed inputs are `ADMIN_HUMAN_API_KEY`, `DEMO_HUMAN_API_KEY`,
 `INCIDENT_HARNESS_API_KEY`, `RESTRICTED_HARNESS_API_KEY`, `TRIAGE_AGENT_MODEL`, and
 `TRIAGE_AGENT_PROVIDER`, plus `REMEDIATION_AGENT_MODEL` and
 `REMEDIATION_AGENT_PROVIDER`. Each API key must be unique, begin with `sre_`, contain at least 32
-characters, and have a unique first eight characters. The model uses `<lab>/<model>` syntax;
-the provider uses the HT-01 provider vocabulary. `.env.example` intentionally contains only
-nonfunctional placeholders.
+characters, and have a unique first eight characters. Generate each one at random, never by hand:
+`echo "sre_admn_$(openssl rand -hex 32)"`, with four other letters in place of `admn` for each key.
+The model uses `<lab>/<model>` syntax; the provider uses the HT-01 provider vocabulary.
+`.env.example` intentionally contains only nonfunctional placeholders.
 
 `AUDIT_HMAC_KEY` protects audit references. `OPENROUTER_API_KEY` is optional for ordinary local
 and deterministic checks; when set, Compose passes it only to `api`. Set

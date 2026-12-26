@@ -136,6 +136,8 @@ transaction owner decides when state and protected audit evidence commit.
 Authentication verifies the key with scrypt in a pool of two threads, off the event loop. When the
 caller has no transaction open, it returns its connection before it waits for a thread, and it
 reads the credential and its principal again before it accepts the key.
+A key that this process has verified before skips scrypt, not the read: the process keeps one HMAC
+tag per credential under a random secret of its own, never the key, and never a wrong key.
 `scripts/credential_changes_e2e.py` checks against a running API that a revocation, rotation,
 expiry or inactivation applies to the next request, also under load.
 
