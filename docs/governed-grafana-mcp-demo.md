@@ -26,7 +26,7 @@ the counter overlay uses the exact same digest.
 
 ## Prerequisites
 
-- Docker and Docker Compose 2.24.4 or newer (the demo overlay uses `!reset`
+- Docker Engine 25 or newer and Docker Compose 2.24.4 or newer (the demo overlay uses `!reset`
   and `!override`).
   The counter uses the API runtime image and its locked `httpx` dependency; no
   host relay install is needed.

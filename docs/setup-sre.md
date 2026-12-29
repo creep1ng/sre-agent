@@ -7,7 +7,7 @@ signal recovery, a successful investigation, remediation, or an OKR.
 ## Before setup (once)
 
 Use one checkout of the integrated release. Requirements: Linux/Unix host,
-Python 3.10+ (stdlib for setup), local Docker Engine with Compose >=2.24.4,
+Python 3.10+ (stdlib for setup), local Docker Engine >=25 with Compose >=2.24.4,
 Git and enough capacity for [OTel prerequisites](demo-env.md). Setup installs
 nothing on the host. It uses only the local Unix Docker socket, never a remote
 Docker context. Running it in a container grants that container local Docker
