@@ -16,14 +16,19 @@ concurrency:
 
 jobs:
   # A pull request that only changes documentation no code reads skips every build and test
-  # job, and one that changes no contract input skips contracts. Pushes to main and scheduled
-  # runs always run them all. The jobs after checks-image say `!cancelled()`, not `always()`: a
+  # job, and one that changes no contract input skips contracts. Pushes to main always run them
+  # all; a scheduled run does too unless the last one already passed on the same commit, and the
+  # Monday run never skips, so drift outside the repository still shows within a week. The jobs after checks-image say `!cancelled()`, not `always()`: a
   # scheduled run goes on after a failure, and a run that a newer push replaced stops.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
+      unchanged: ${{ steps.classify.outputs.unchanged }}
       contracts: ${{ steps.classify.outputs.contracts }}
       releases: ${{ steps.classify.outputs.releases }}
     steps:
@@ -33,11 +38,20 @@ jobs:
           persist-credentials: false
       - name: Classify the changed paths
         id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           docs_only=false
+          unchanged=false
           contracts=true
           releases=validate:releases:locked
           [ "${GITHUB_EVENT_NAME}" != schedule ] || releases=validate:releases
+          if [ "${GITHUB_EVENT_NAME}" = schedule ] && [ "${GITHUB_RUN_ATTEMPT}" = 1 ] && [ "$(date -u +%u)" != 1 ]; then
+            # The first run that passes on a commit was a full one. An API error runs everything, and
+            # so does a re-run: the lookup would miss the failure that it repeats.
+            last="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?event=schedule&status=completed&head_sha=${GITHUB_SHA}&per_page=1" --jq '.workflow_runs[0].conclusion // "none"')" || last=unknown
+            [ "${last}" != success ] || unchanged=true
+          fi
           if [ "${GITHUB_EVENT_NAME}" = pull_request ]; then
             # The pull_request checkout is the merge commit; its first parent is the base.
             changed="$(git diff --name-only HEAD^1 HEAD)"
@@ -67,12 +81,12 @@ jobs:
             fi
             printf '%s\n' "${changed}"
           fi
-          echo "docs_only=${docs_only} contracts=${contracts} releases=${releases}"
-          printf 'docs_only=%s\ncontracts=%s\nreleases=%s\n' "${docs_only}" "${contracts}" "${releases}" >> "${GITHUB_OUTPUT}"
+          echo "docs_only=${docs_only} unchanged=${unchanged} contracts=${contracts} releases=${releases}"
+          printf 'docs_only=%s\nunchanged=%s\ncontracts=%s\nreleases=%s\n' "${docs_only}" "${unchanged}" "${contracts}" "${releases}" >> "${GITHUB_OUTPUT}"
 
   configuration-lock:
     needs: changes
-    if: ${{ needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.unchanged != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -83,7 +97,7 @@ jobs:
   # Not behind configuration-lock: the checks image builds on the same locked base stage.
   checks-image:
     needs: changes
-    if: ${{ needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.unchanged != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -110,8 +124,8 @@ jobs:
           python scripts/validate_ci_hardening.py'
 
   unit:
-    needs: checks-image
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || needs.checks-image.result == 'success') }}
+    needs: [changes, checks-image]
+    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.changes.outputs.unchanged != 'true') || needs.checks-image.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # tests/conftest.py gives each test file to exactly one shard (PYTEST_SHARD). A pull request
@@ -143,7 +157,7 @@ jobs:
 
   contracts:
     needs: [changes, checks-image]
-    if: ${{ !cancelled() && needs.changes.outputs.contracts != 'false' && (github.event_name == 'schedule' || needs.checks-image.result == 'success') }}
+    if: ${{ !cancelled() && needs.changes.outputs.contracts != 'false' && ((github.event_name == 'schedule' && needs.changes.outputs.unchanged != 'true') || needs.checks-image.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -184,8 +198,8 @@ jobs:
         run: docker compose --project-name ci-contracts-${{ github.run_id }} --profile harness down -v --remove-orphans
 
   static-web:
-    needs: checks-image
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || needs.checks-image.result == 'success') }}
+    needs: [changes, checks-image]
+    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.changes.outputs.unchanged != 'true') || needs.checks-image.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -204,8 +218,8 @@ jobs:
   # The composed stack, the browser suite and the journeys each build their own images, so they
   # run alongside unit and contracts.
   compose-smoke:
-    needs: checks-image
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || needs.checks-image.result == 'success') }}
+    needs: [changes, checks-image]
+    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.changes.outputs.unchanged != 'true') || needs.checks-image.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -255,8 +269,8 @@ jobs:
         run: docker compose --project-name ci-smoke-${{ github.run_id }} down -v --remove-orphans
 
   production-browser:
-    needs: checks-image
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || needs.checks-image.result == 'success') }}
+    needs: [changes, checks-image]
+    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.changes.outputs.unchanged != 'true') || needs.checks-image.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -310,8 +324,8 @@ jobs:
         run: docker compose -f compose.yaml -f compose.e2e.yaml --project-name ci-browser-${{ github.run_id }} down -v --remove-orphans
 
   real-journeys:
-    needs: checks-image
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || needs.checks-image.result == 'success') }}
+    needs: [changes, checks-image]
+    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.changes.outputs.unchanged != 'true') || needs.checks-image.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -341,8 +355,8 @@ jobs:
         run: docker compose -f compose.yaml -f compose.e2e.yaml --project-name ci-journeys-${{ github.run_id }} --profile e2e down -v --remove-orphans
 
   deploy-executor:
-    needs: checks-image
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || needs.checks-image.result == 'success') }}
+    needs: [changes, checks-image]
+    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.changes.outputs.unchanged != 'true') || needs.checks-image.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -393,6 +407,7 @@ jobs:
     env:
       CHANGES_RESULT: ${{ needs.changes.result }}
       DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+      UNCHANGED: ${{ needs.changes.outputs.unchanged }}
       CONTRACTS_NEEDED: ${{ needs.changes.outputs.contracts }}
       CONFIGURATION_LOCK_RESULT: ${{ needs.configuration-lock.result }}
       CHECKS_IMAGE_RESULT: ${{ needs.checks-image.result }}
@@ -416,6 +431,7 @@ jobs:
           event=${GITHUB_EVENT_NAME}
           changes=${CHANGES_RESULT}
           docs-only=${DOCS_ONLY}
+          unchanged-schedule=${UNCHANGED}
           contracts-needed=${CONTRACTS_NEEDED}
           configuration-lock=${CONFIGURATION_LOCK_RESULT}
           checks-image=${CHECKS_IMAGE_RESULT}
@@ -442,9 +458,10 @@ jobs:
             echo "changes ended as ${CHANGES_RESULT}; quality gate requires success."
             exit 1
           fi
-          # Only a documentation-only pull request may skip, and then every job must have skipped.
+          # Only a documentation-only pull request, or a scheduled run on a commit that the last one
+          # already passed, may skip, and then every job must have skipped.
           expected=success
-          if [ "${DOCS_ONLY}" = "true" ]; then expected=skipped; fi
+          if [ "${DOCS_ONLY}" = "true" ] || [ "${UNCHANGED}" = "true" ]; then expected=skipped; fi
           for result in \
             "configuration-lock:${CONFIGURATION_LOCK_RESULT}" \
             "checks-image:${CHECKS_IMAGE_RESULT}" \
