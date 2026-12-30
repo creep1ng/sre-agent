@@ -14,7 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import Text, func, literal, literal_column, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from sre_agent.gate.authentication import authorize_governed_access
@@ -32,7 +32,7 @@ from sre_agent.gate.pipeline import (
 from sre_agent.gateway.audit import AuditProjector
 from sre_agent.gateway.usage_requests import read_requests
 from sre_agent.gateway.usage_requests_models import UsageRequestsResponse
-from sre_agent.persistence.models import AuditEventRow
+from sre_agent.persistence.models import AUDIT_INCIDENT_DIGEST, AUDIT_REQUEST_ID, AuditEventRow
 
 SUPPORTED_MONTH_PATTERN = (
     r"^(?:(?:000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|"
@@ -220,44 +220,30 @@ class UsageReadProjection:
         if selectors != 1:
             raise ValueError("exactly one usage selector is required")
 
+        request_ids = literal_column(AUDIT_REQUEST_ID, Text)
         statement = select(
             AuditEventRow.event_id.label("event_id"),
             AuditEventRow.occurred_at,
             AuditEventRow.stage.label("stage"),
-            AuditEventRow.correlation["request_id"].astext.label("request_id"),
+            request_ids.label("request_id"),
             AuditEventRow.correlation["incident_ref"].label("incident_ref"),
             AuditEventRow.correlation["run_ref"].label("run_ref"),
             AuditEventRow.consumption,
-        )
-        request_ids = AuditEventRow.correlation["request_id"].astext
-        canonical_months = (
-            select(
-                request_ids.label("request_id"),
-                func.min(AuditEventRow.occurred_at).label("canonical_at"),
-            )
-            .where(AuditEventRow.operation == "responses.create")
-            .group_by(request_ids)
-            .subquery()
-        )
-        statement = (
-            statement.add_columns(canonical_months.c.canonical_at)
-            .join(canonical_months, request_ids == canonical_months.c.request_id)
-            .where(AuditEventRow.operation == "responses.create")
-        )
+        ).where(AuditEventRow.operation == "responses.create")
+        # A request's first instant. By request or incident every row of a chosen request is read,
+        # so the window sees it; a month has to know it for all requests before it can choose.
+        canonical_at = func.min(AuditEventRow.occurred_at).over(partition_by=request_ids)
 
         incident_ref = None
         if request_id is not None:
-            statement = statement.where(
-                AuditEventRow.correlation["request_id"].astext == str(request_id)
-            )
+            statement = statement.where(request_ids == literal(str(request_id)))
             selected_filter: dict[str, str] = {"request_id": str(request_id)}
         elif incident_id is not None:
             incident_ref = self._audit.reference("incident_id", incident_id).model_dump(mode="json")
             # Select requests first: conflicting attribution must remain visible.
             incident_requests = select(request_ids).where(
                 AuditEventRow.operation == "responses.create",
-                AuditEventRow.correlation["incident_ref"]["digest"].astext
-                == incident_ref["digest"],
+                literal_column(AUDIT_INCIDENT_DIGEST, Text) == literal(incident_ref["digest"]),
                 AuditEventRow.correlation["incident_ref"]["key_version"].as_integer()
                 == incident_ref["key_version"],
                 AuditEventRow.correlation["incident_ref"]["algorithm"].astext
@@ -267,18 +253,34 @@ class UsageReadProjection:
             selected_filter = {"incident_id": incident_id}
         else:
             month_start, month_end = self._month_range(month or "")
-            statement = statement.where(
+            canonical_months = (
+                select(
+                    request_ids.label("request_id"),
+                    func.min(AuditEventRow.occurred_at).label("canonical_at"),
+                )
+                .where(AuditEventRow.operation == "responses.create")
+                .group_by(request_ids)
+                .subquery()
+            )
+            canonical_at = canonical_months.c.canonical_at
+            statement = statement.join(
+                canonical_months, request_ids == canonical_months.c.request_id
+            ).where(
                 canonical_months.c.canonical_at >= month_start,
                 canonical_months.c.canonical_at < month_end,
             )
             selected_filter = {"month": month}
 
-        statement = statement.order_by(
-            canonical_months.c.canonical_at.asc(),
-            request_ids.asc(),
-            AuditEventRow.occurred_at.asc(),
-            AuditEventRow.event_id.asc(),
-        ).limit(self.MAX_ROWS + 1)
+        statement = (
+            statement.add_columns(canonical_at.label("canonical_at"))
+            .order_by(
+                canonical_at.asc(),
+                request_ids.asc(),
+                AuditEventRow.occurred_at.asc(),
+                AuditEventRow.event_id.asc(),
+            )
+            .limit(self.MAX_ROWS + 1)
+        )
         async with self._sessions() as session:
             rows = (await session.execute(statement)).mappings().all()
         if len(rows) > self.MAX_ROWS:

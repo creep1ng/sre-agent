@@ -816,7 +816,7 @@ def test_persisted_bok_audit_blocks_lossy_downgrade(client):
         # The blocked downgrade leaves the schema on the current head with the BoK
         # evidence that made it lossy still present.
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "20261225_01",
+            "20261225_02",
         )
         assert connection.execute(
             "SELECT count(*) FROM audit_events WHERE operation='bok.search'"

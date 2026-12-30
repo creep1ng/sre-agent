@@ -455,6 +455,13 @@ class ConsumptionReservationRow(Base):
     created_at = required(DateTime(timezone=True))
 
 
+# What the audit lookups filter on, as the SQL text of their expression indexes. Queries use this
+# text through `literal_column`: with the JSON keys as bind parameters, or spelled as a subscript
+# the way SQLAlchemy does, PostgreSQL would not match the index and would scan the table.
+AUDIT_REQUEST_ID = "(correlation ->> 'request_id')"
+AUDIT_INCIDENT_DIGEST = "((correlation -> 'incident_ref') ->> 'digest')"
+
+
 class AuditEventRow(Base):
     __tablename__ = "audit_events"
     __table_args__ = (
@@ -519,6 +526,12 @@ class AuditEventRow(Base):
             "ix_audit_events_mitigation_execute",
             sa.text("occurred_at DESC"),
             postgresql_where=sa.text("operation = 'mitigation.execute'"),
+        ),
+        sa.Index("ix_audit_events_request", sa.text(AUDIT_REQUEST_ID)),
+        sa.Index(
+            "ix_audit_events_incident",
+            sa.text(AUDIT_INCIDENT_DIGEST),
+            postgresql_where=sa.text(f"{AUDIT_INCIDENT_DIGEST} IS NOT NULL"),
         ),
     )
     event_id = mapped_column(String(40), primary_key=True)
