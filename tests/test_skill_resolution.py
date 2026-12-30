@@ -17,6 +17,7 @@ from test_control_acceptance import migrated_acceptance_database as _database_fi
 
 from sre_agent.gateway.skills import SkillResolutionResponse
 from sre_agent.persistence import repositories
+from sre_agent.persistence.api_keys import VerifiedKeys
 
 INCIDENT_KEY = SEED_ENV["INCIDENT_HARNESS_API_KEY"]
 
@@ -248,6 +249,8 @@ def test_direct_dependencies_reuse_verified_context_and_fail_closed_atomically(
         return original_verify(key, encoded_hash)
 
     monkeypatch.setattr(repositories, "verify_api_key", counted_real_verification)
+    # Without the cache of verified keys every authentication runs scrypt, so the count shows them.
+    monkeypatch.setattr(repositories, "VERIFIED_KEYS", VerifiedKeys(limit=0))
     response = client.get(f"/v1/skills/{root_id}/1.0.0/resolve", headers=headers(INCIDENT_KEY))
     assert response.status_code == 200, response.text
     assert [item["skill_id"] for item in response.json()["dependencies"]] == dependency_ids
