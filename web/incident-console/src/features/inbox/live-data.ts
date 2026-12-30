@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { POLL_MS, useLive } from "@/lib/live";
+import { readSignal, retryDelay } from "@/lib/read";
 
 /** One row of GET /v1/incidents (incident-list:1.1.0). */
 export interface InboxIncident {
@@ -45,13 +46,17 @@ export type InboxPhase = "idle" | "loading" | "ready" | "auth" | "forbidden" | "
 
 interface InboxData {
   phase: InboxPhase;
+  /** The last poll failed while a previous answer stays on screen. */
+  stale: boolean;
   incidents: InboxIncident[];
   changes: ChangeEvent[];
   /** The pending mitigation's own words by incident, read under run.read_context; null without that grant. */
   proposals: Record<string, string | null>;
 }
 
-export const useInboxData = create<InboxData>(() => ({ phase: "idle", incidents: [], changes: [], proposals: {} }));
+const EMPTY: InboxData = { phase: "idle", stale: false, incidents: [], changes: [], proposals: {} };
+
+export const useInboxData = create<InboxData>(() => EMPTY);
 
 type Reply = { kind: "ok"; body: unknown } | { kind: "auth" } | { kind: "forbidden" } | { kind: "transient" };
 
@@ -63,10 +68,10 @@ async function read(path: string, token: string, signal: AbortSignal): Promise<R
       headers: { Accept: "application/json", Authorization: `Bearer ${token}` },
       credentials: "omit",
       cache: "no-store",
-      signal,
+      signal: readSignal(signal),
     });
   } catch (error) {
-    if ((error as { name?: string } | null)?.name === "AbortError") throw error;
+    if (signal.aborted) throw error;
     return { kind: "transient" };
   }
   if (response.status === 401) return { kind: "auth" };
@@ -74,7 +79,8 @@ async function read(path: string, token: string, signal: AbortSignal): Promise<R
   if (response.status !== 200) return { kind: "transient" };
   try {
     return { kind: "ok", body: await response.json() };
-  } catch {
+  } catch (error) {
+    if (signal.aborted) throw error;
     return { kind: "transient" };
   }
 }
@@ -84,6 +90,7 @@ async function proposal(incident: InboxIncident, token: string, signal: AbortSig
   const decision = incident.pending_decision;
   if (decision?.command !== "approve_mitigation") return null;
   const reply = await read(`/v1/incidents/${incident.incident_id}/runs/${decision.run_id}/context`, token, signal);
+  if (reply.kind === "transient") return useInboxData.getState().proposals[incident.incident_id] ?? null;
   if (reply.kind !== "ok") return null;
   const strategy = (reply.body as { reasoning?: { mitigation_strategy?: { description?: unknown } | null } }).reasoning
     ?.mitigation_strategy;
@@ -96,40 +103,45 @@ let timer: number | undefined;
 async function poll(token: string) {
   controller?.abort();
   const current = (controller = new AbortController());
+  const started = performance.now();
+  let failed = false;
   try {
     const [incidents, changes] = await Promise.all([
       read("/v1/incidents?status=recent&limit=100", token, current.signal),
       read("/v1/changes?limit=100", token, current.signal),
     ]);
+    failed = incidents.kind === "transient" || changes.kind === "transient";
     if (incidents.kind === "auth" || incidents.kind === "forbidden") {
-      useInboxData.setState({ phase: incidents.kind, incidents: [], changes: [], proposals: {} });
+      useInboxData.setState({ ...EMPTY, phase: incidents.kind });
     } else if (incidents.kind === "transient") {
       // Keep what is on screen; only an empty inbox says the read failed.
-      if (useInboxData.getState().phase !== "ready") useInboxData.setState({ phase: "error" });
+      useInboxData.setState((state) => (state.phase === "ready" ? { stale: true } : { phase: "error" }));
     } else {
       const rows = (incidents.body as { incidents?: InboxIncident[] }).incidents ?? [];
       const pending = rows.filter((row) => row.pending_decision);
       const words = await Promise.all(pending.map((row) => proposal(row, token, current.signal)));
-      useInboxData.setState({
+      useInboxData.setState((state) => ({
         phase: "ready",
+        stale: failed,
         incidents: rows,
-        // A reader without change.read still sees the rest of the inbox.
-        changes: changes.kind === "ok" ? ((changes.body as { changes?: ChangeEvent[] }).changes ?? []) : [],
+        // A reader without change.read still sees the rest of the inbox; a failed read keeps its rows.
+        changes: changes.kind === "ok" ? ((changes.body as { changes?: ChangeEvent[] }).changes ?? []) : failed ? state.changes : [],
         proposals: Object.fromEntries(pending.map((row, index) => [row.incident_id, words[index]])),
-      });
+      }));
     }
   } catch {
     return;
   }
-  if (controller === current) timer = window.setTimeout(() => void poll(token), POLL_MS);
+  if (controller === current) timer = window.setTimeout(() => void poll(token), failed ? retryDelay(started, POLL_MS) : POLL_MS);
 }
 
 /** Polls the inbox reads for the connected credential until stopped; returns the stop function. */
 export function watchInbox(): () => void {
   const restart = (token: string | null) => {
     stop();
-    if (!token) return useInboxData.setState({ phase: "idle", incidents: [], changes: [], proposals: {} });
-    useInboxData.setState({ phase: "loading" });
+    if (!token) return useInboxData.setState(EMPTY);
+    // A failed read keeps what is on screen, which must be this credential's.
+    useInboxData.setState({ ...EMPTY, phase: "loading" });
     void poll(token);
   };
   const stop = () => {

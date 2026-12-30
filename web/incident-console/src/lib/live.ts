@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { fetchAlerts } from "./api";
+import { retryDelay } from "./read";
 import type { LiveAlert } from "./types";
 
 export const POLL_MS = 15_000;
@@ -61,6 +62,7 @@ async function poll() {
   const token = useLive.getState().token;
   if (!active || !token) return;
   const run = ++generation;
+  const started = performance.now();
   controller?.abort();
   controller = new AbortController();
   let result;
@@ -91,7 +93,7 @@ async function poll() {
       stale: state.lastSuccessAt !== null,
       phase: state.lastSuccessAt !== null ? state.phase : "error",
     });
-    schedule(result.retryAfterMs ?? POLL_MS);
+    schedule(result.retryAfterMs ?? retryDelay(started, POLL_MS));
   }
 }
 
