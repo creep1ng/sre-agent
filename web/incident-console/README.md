@@ -21,7 +21,8 @@ to the API in its own follow-up PR, using the map below.
   Web Storage, logs or telemetry, and a reload clears it. The dialog is the only way in: there is
   no fixture or test hook that injects a token.
 - **Polling.** The first request runs when the key is connected; the next one starts 15 s after
-  each answer finishes. A 503 `Retry-After` is honored.
+  each answer finishes. A 503 `Retry-After` is honored. A hidden tab keeps only this read, whose
+  alerts its title counts; the rest of the inbox is read again as soon as the tab is shown.
 - **Failures.** A transient failure keeps the last list and shows a retry banner. An invalid key
   (401) clears the list and stops polling until another key is connected; a missing `alert.read`
   grant (403) clears the list but keeps polling, because grants can change while the tab is open.
@@ -212,7 +213,8 @@ In live mode `/app/incidentes/:id` reads the real API (`src/lib/live-incident.ts
 RC-1): the hypothesis as prose whose underlined claims open their evidence and jump to their
 timeline step, one chronological timeline, the agent's live status and the proposal card, whose
 «Aprobar» and «Rechazar» send the governed `approve_mitigation` / `reject_mitigation` command.
-Copy lives in the `incident` namespace (`src/i18n/{es,en}/incident.ts`).
+Copy lives in the `incident` namespace (`src/i18n/{es,en}/incident.ts`). A poll reads the incident,
+then only the runs whose `version` or `updated_at` moved in its summary, up to four at a time.
 
 Once decided, the proposal leaves amber and becomes «Decisiones tomadas»: each decision with
 what, who and when. The meta row's clock is the newest event of the incident or its runs. After

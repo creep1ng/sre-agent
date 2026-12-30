@@ -5,6 +5,8 @@
  */
 const READ_TIMEOUT_MS = 20_000;
 const RETRY_MS = 1_000;
+/** A browser opens 6 connections to a host over HTTP/1.1; the alerts and a decision need one too. */
+const PARALLEL_READS = 4;
 
 /**
  * The signal of one read, headers and body: the caller's abort or the timeout. A caller tells
@@ -21,6 +23,26 @@ export function readSignal(signal?: AbortSignal): AbortSignal {
     source.addEventListener("abort", () => read.abort(source.reason), { signal: read.signal });
   }
   return read.signal;
+}
+
+/**
+ * Reads every item, a few at a time, each with the signal it is given. The first failure is the one
+ * thrown and aborts the other reads, so none of them ends during the poll that follows.
+ */
+export async function readAll<T>(items: T[], signal: AbortSignal, read: (item: T, signal: AbortSignal) => Promise<void>): Promise<void> {
+  const batch = new AbortController();
+  const stop = () => batch.abort(signal.reason);
+  if (signal.aborted) stop();
+  signal.addEventListener("abort", stop, { signal: batch.signal });
+  const queue = items.values(); // Shared: each lane takes the next item.
+  const lane = async () => {
+    for (const item of queue) await read(item, batch.signal);
+  };
+  try {
+    await Promise.all(Array.from({ length: PARALLEL_READS }, lane));
+  } finally {
+    batch.abort();
+  }
 }
 
 /**

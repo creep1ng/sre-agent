@@ -13,7 +13,10 @@ import { expect, request, test, type Page } from "@playwright/test";
  * 5. the inbox breaks in the light theme or in English;
  * 6. a link does not open its incident;
  * 7. after a read that never gets an answer the inbox or the incident page stops asking, says
- *    nothing about it, blanks what it showed, or takes a whole poll interval to be fresh again.
+ *    nothing about it, blanks what it showed, or takes a whole poll interval to be fresh again;
+ * 8. a poll of an incident where nothing happened reads its runs again;
+ * 9. a hidden inbox keeps asking for more than the alerts its tab title counts, or is not read
+ *    again as soon as it is shown.
  */
 const STAMP = process.env.INBOX_STAMP ?? "";
 const KEY = process.env.DEMO_HUMAN_API_KEY ?? "";
@@ -145,6 +148,61 @@ test("a lost answer is said, and the page is fresh soon after the API answers ag
     await expect(stale).toHaveCount(0, { timeout: 30_000 });
     await page.close();
   }));
+});
+
+/** Matches a request or a response by a part of its address. */
+const to = (part: string) => (sent: { url(): string }) => sent.url().includes(part);
+
+/** The API paths the page asks for from now on. */
+function askedBy(page: Page): string[] {
+  const asked: string[] = [];
+  page.on("request", (sent) => to("/api/v1/")(sent) && asked.push(new URL(sent.url()).pathname));
+  return asked;
+}
+
+test("a poll of an incident where nothing happened reads no run again", async ({ page }) => {
+  await page.clock.install();
+  const asked = askedBy(page);
+  await open(page, "Conectar API", `./incidentes/${PENDING}`);
+  await expect(page.locator("h1[data-title]")).toBeVisible();
+  // Its run waits for a person, so it has not ended.
+  for (const poll of ["first", "second"]) {
+    asked.length = 0;
+    // The service's changes are the last read of this incident's poll, after its runs.
+    const last = page.waitForResponse(to("/api/v1/changes?"));
+    await page.clock.fastForward(16_000);
+    await last;
+    expect(asked.filter((path) => path.startsWith("/api/v1/incidents")), `${poll} poll`).toEqual([`/api/v1/incidents/${PENDING}`]);
+  }
+});
+
+test("a hidden inbox asks only for the alerts of its title, and is read again when shown", async ({ page }) => {
+  // A headless page is never hidden, so the test says it is, as the browser would.
+  const show = (state: "hidden" | "visible") =>
+    page.evaluate((value) => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => value });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, state);
+  await page.clock.install();
+  const asked = askedBy(page);
+  await open(page);
+  await expect(page.locator("article[data-decision]")).toContainText("Turn the paymentFailure feature flag off.");
+  await show("hidden");
+  // The poll already scheduled still runs; the proposal's words are its last read.
+  const last = page.waitForResponse(to("/context"));
+  await page.clock.fastForward(16_000);
+  await last;
+  asked.length = 0;
+  for (let poll = 0; poll < 3; poll++) {
+    const alerts = page.waitForResponse(to("/api/v1/alerts"));
+    await page.clock.fastForward(16_000);
+    await alerts;
+  }
+  expect(new Set(asked)).toEqual(new Set(["/api/v1/alerts"]));
+  const fresh = page.waitForResponse(to("/context"), { timeout: 5_000 });
+  await show("visible");
+  await fresh;
+  await expect(page.locator("article[data-decision]")).toContainText("Turn the paymentFailure feature flag off.");
 });
 
 test("once the decision is taken, nothing waits and nothing is amber", async ({ page }) => {
