@@ -1,4 +1,5 @@
 import { useLive } from "./live";
+import { readSignal } from "./read";
 
 /*
  * Same-origin calls to the governed control plane with the credential of the console's session.
@@ -278,6 +279,7 @@ async function request<T>(
       credentials: "omit",
       cache: "no-store",
       redirect: "error",
+      signal: method === "GET" ? readSignal() : undefined,
     });
   } catch {
     return { ok: false, error: "network" };

@@ -24,6 +24,7 @@ const inbox = {
   "state.error": "No pudimos leer tu bandeja. Se reintenta sola.",
   "state.loading": "Leyendo tu bandeja…",
   "state.action": "Conectar API",
+  stale: "Sin conexión con la API",
 };
 
 export default inbox;

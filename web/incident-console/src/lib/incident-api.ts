@@ -1,3 +1,4 @@
+import { readSignal } from "./read";
 import type { Severity } from "./types";
 
 /*
@@ -199,6 +200,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+/** One request. It throws when the caller aborted it or a read timed out; any other failure is a result. */
 async function call<T>(
   token: string,
   path: string,
@@ -206,6 +208,8 @@ async function call<T>(
   accept: (body: unknown) => body is T,
   send?: { body: unknown; key: string },
 ): Promise<ApiResult<T>> {
+  // The page reads /whoami once: timed out it would disable every decision until a reload.
+  const limited = send || path === "/whoami" ? signal : readSignal(signal);
   let response: Response;
   try {
     response = await fetch(`/api/v1${path}`, {
@@ -218,10 +222,10 @@ async function call<T>(
       body: send ? JSON.stringify(send.body) : undefined,
       credentials: "omit",
       cache: "no-store",
-      signal,
+      signal: limited,
     });
   } catch (error) {
-    if ((error as { name?: string } | null)?.name === "AbortError") throw error;
+    if (limited.aborted) throw error;
     return { kind: "transient" };
   }
   if (response.status === 401) return { kind: "auth" };
@@ -239,7 +243,8 @@ async function call<T>(
   try {
     const body: unknown = await response.json();
     return accept(body) ? { kind: "ok", body } : { kind: "transient" };
-  } catch {
+  } catch (error) {
+    if (limited.aborted) throw error;
     return { kind: "transient" };
   }
 }

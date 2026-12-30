@@ -152,7 +152,7 @@ test.describe("catálogo de acciones RC-2 contra la API real", () => {
     // The link opens the incident the run belongs to.
     await rollback.getByRole("link", { name: "Ver el incidente" }).click();
     await expect(page).toHaveURL(new RegExp(`/app/incidentes/${incident}$`));
-    await expect(page.getByRole("heading", { level: 1 })).toHaveText("sre-checkout no puede cobrar");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Fallan los cobros en checkout");
 
     // The same page in English, after the run.
     const english = await page.context().newPage();

@@ -1,3 +1,4 @@
+import { readSignal } from "./read";
 import type { LiveAlert, Severity, TriageStatus } from "./types";
 import { SEVERITIES } from "./vocabulary";
 
@@ -41,10 +42,10 @@ export async function fetchAlerts(token: string, signal: AbortSignal): Promise<A
       },
       credentials: "omit",
       cache: "no-store",
-      signal,
+      signal: readSignal(signal),
     });
   } catch (error) {
-    if ((error as { name?: string } | null)?.name === "AbortError") throw error;
+    if (signal.aborted) throw error;
     return { kind: "transient" };
   }
   if (response.status === 401) return { kind: "auth" };

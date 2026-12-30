@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { access, lstat, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, win32 } from "node:path";
@@ -55,7 +56,18 @@ async function materializeRelease(entry, version) {
   for (const kind of ["domain", "http"]) for (const name of await readdir(join(release, kind))) if (name.endsWith(".schema.json")) { const file = await checkedFile(join(release, kind, name), approved, `Schema ${name}`); await writeFile(join(temporary, name), JSON.stringify(rewriteUrns(JSON.parse(await readFile(file, "utf8")), version))); }
   const target = join(temporary, `${name}.json`); await writeFile(target, JSON.stringify(rewriteUrns(await readContractFile(entry), version))); return target;
 }
-export async function runReleaseOpenapi(name, output, version = "1.0.0") { if (!API_NAMES.has(name) || !SEMVER.test(version)) throw new Error(`Unknown API or invalid release: ${name}/${version}`); const source = join(schemaRoot, `releases/${version}/openapi/${name}.yaml`), target = await checkedOutput(output); await rm(target, { force: true }); try { return await runOpenapi("bundle", await materializeRelease(source, version), target); } catch (error) { await rm(target, { force: true }); throw error; } }
+// Validating one release asks for the same two bundles eight times, and each costs two Redocly
+// processes. Within this process, byte-identical input (the entry and every schema beside it)
+// reuses the first result; a changed byte, or a failed run, is linted and bundled again.
+const bundles = new Map();
+async function bundleOnce(entry, target) {
+  const root = dirname(entry), hash = createHash("sha256").update(basename(entry));
+  for (const name of (await readdir(root)).sort()) hash.update(`\0${name}\0`).update(await readFile(join(root, name)));
+  const key = hash.digest("hex"), known = bundles.get(key);
+  if (known) { await writeFile(target, known.bundle); return known.log; }
+  const log = await runOpenapi("bundle", entry, target); bundles.set(key, { log, bundle: await readFile(target) }); return log;
+}
+export async function runReleaseOpenapi(name, output, version = "1.0.0") { if (!API_NAMES.has(name) || !SEMVER.test(version)) throw new Error(`Unknown API or invalid release: ${name}/${version}`); const source = join(schemaRoot, `releases/${version}/openapi/${name}.yaml`), target = await checkedOutput(output); await rm(target, { force: true }); try { return await bundleOnce(await materializeRelease(source, version), target); } catch (error) { await rm(target, { force: true }); throw error; } }
 export async function runOpenapi(mode, entry, output, runner = spawnSync) {
   if (!['lint', 'bundle'].includes(mode)) throw new Error("Mode must be lint or bundle"); const source = resolve(entry), target = mode === "bundle" ? await checkedOutput(output) : null;
   if (target) await rm(target, { force: true }); try { await preflightOpenapi(source); const logs = [invoke(["lint", source], runner)]; if (mode === "bundle") logs.push(invoke(["bundle", source, "-o", target], runner)); return logs.join(""); } catch (error) { if (target) await rm(target, { force: true }); throw error; }
