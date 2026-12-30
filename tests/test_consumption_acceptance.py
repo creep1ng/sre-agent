@@ -488,7 +488,9 @@ def test_ca8_utc_rollover_and_hot_policy_update_keep_inflight_admission(
     from sre_agent.gateway import audit, responses
 
     suffix = "uncertain" if first_call_uncertain else "settled"
-    year = 2026 + int(first_call_uncertain)
+    # Both simulated Januaries must be in the past: the earlier tests leave audit rows at the
+    # real time, and those would count as legacy usage of a simulated month that is current.
+    year = 2025 + int(first_call_uncertain)
     old_incident = f"ca8-before-{suffix}"
     new_incident = f"ca8-after-{suffix}"
     seed_incident(old_incident)
