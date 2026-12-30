@@ -515,6 +515,11 @@ class AuditEventRow(Base):
             "exporter_result IN ('not_attempted','succeeded','failed')",
             name="ck_audit_events_exporter",
         ),
+        sa.Index(
+            "ix_audit_events_mitigation_execute",
+            sa.text("occurred_at DESC"),
+            postgresql_where=sa.text("operation = 'mitigation.execute'"),
+        ),
     )
     event_id = mapped_column(String(40), primary_key=True)
     occurred_at = required(DateTime(timezone=True))
