@@ -1,0 +1,234 @@
+/// Enrolled services and the named operations: what is not here does not exist for the executor.
+namespace sre.executor
+
+pub struct Service {
+    pub service: str
+    pub compose_service: str
+    /// `None`: the executor's own Compose project.
+    pub compose_project: Option<str>
+    pub image_repository: Option<str>
+    /// Sorted by name.
+    pub operations: Vec<str>
+    /// `flag.set` only: each flag the service may set, with the only variants it may set it to.
+    pub flags: Vec<(str, Vec<str>)>
+}
+
+/// The catalog file does not describe services the executor can act on.
+pub struct CatalogError { pub why: str }
+
+priv const OPERATIONS: [str; 3] = ["deployment.rollback", "deployment.restart", "flag.set"]
+
+priv fn uses_docker(s: Service) -> bool { s.operations.contains("deployment.rollback") || s.operations.contains("deployment.restart") }
+
+/// `^[a-z][a-z0-9-]{0,62}$`
+priv fn is_service(s: str) -> bool {
+    s.len() >= 1 && s.len() <= 63 && s.byte(0) >= 'a' && s.byte(0) <= 'z'
+        && sre.vocabulary.all(s, { c => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' })
+}
+
+priv fn alnum(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+
+/// Docker's tag grammar, `^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`: never a repository, digest or path.
+priv fn is_tag(s: str) -> bool {
+    s.len() >= 1 && s.len() <= 128 && (alnum(s.byte(0)) || s.byte(0) == '_')
+        && sre.vocabulary.all(s, { c => alnum(c) || c == '_' || c == '.' || c == '-' })
+}
+
+/// `^[A-Za-z][A-Za-z0-9_]{0,63}$`
+priv fn is_flag(s: str) -> bool {
+    s.len() >= 1 && s.len() <= 64 && alnum(s.byte(0)) && s.byte(0) > '9' && sre.vocabulary.all(s, { c => alnum(c) || c == '_' })
+}
+
+/// `^[A-Za-z0-9%][A-Za-z0-9%_.-]{0,31}$`
+priv fn is_variant(s: str) -> bool {
+    s.len() >= 1 && s.len() <= 32 && (alnum(s.byte(0)) || s.byte(0) == '%')
+        && sre.vocabulary.all(s, { c => alnum(c) || c == '%' || c == '_' || c == '.' || c == '-' })
+}
+
+/// The parameters an operation takes besides the service, in order.
+priv fn parameters_of(operation: str) -> Vec<str> {
+    match operation {
+        "deployment.rollback" => ["to_tag"]
+        "flag.set" => ["flag", "variant"]
+        _ => []
+    }
+}
+
+priv fn matches_pattern(name: str, value: str) -> bool {
+    match name { "service" => is_service(value), "to_tag" => is_tag(value), "flag" => is_flag(value), _ => is_variant(value) }
+}
+
+priv fn pattern(name: str) -> str {
+    match name {
+        "service" => r"^[a-z][a-z0-9-]{0,62}$"
+        "to_tag" => r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+        "flag" => r"^[A-Za-z][A-Za-z0-9_]{0,63}$"
+        _ => r"^[A-Za-z0-9%][A-Za-z0-9%_.-]{0,31}$"
+    }
+}
+
+priv fn input_name(operation: str) -> str {
+    match operation { "deployment.rollback" => "RollbackInput", "flag.set" => "FlagSetInput", _ => "RestartInput" }
+}
+
+/// What is wrong with a request body, member by member; empty when it is a valid input.
+priv fn input_errors(operation: str, body: std.json.Value) -> str {
+    let .Object { keys, .. } = body else {
+        return ": Input should be a valid dictionary or instance of ${input_name(operation)}"
+    }
+    let known: Vec<str> = ["service"]
+    for p in parameters_of(operation) { known.push(p.clone()) }
+    let found: Vec<str> = []
+    for name in known {
+        match body.get_view(name) {
+            .None => found.push("$name: Field required")
+            .Some(.Str(value)) => if !matches_pattern(name, value) { found.push("$name: String should match pattern '${pattern(name)}'") }
+            .Some(_) => found.push("$name: Input should be a valid string")
+        }
+    }
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys.get(i).clone()
+        if known.contains(key) || seen.contains(key) { continue }
+        found.push("$key: Extra inputs are not permitted")
+        seen.push(key)
+    }
+    std.text.join(found, "; ")
+}
+
+priv fn describe_operation(name: str) -> std.json.Value {
+    let parameters: Vec<std.json.Value> = []
+    for p in parameters_of(name) { parameters.push(text(p)) }
+    let risk = std.json.object()
+    risk.push("reversible", .Bool(name != "deployment.restart"))
+    risk.push("touches_data", .Bool(false))
+    risk.push("blast_radius", text("service"))
+    risk.push("downtime", text(if name == "flag.set" { "none" } else { "seconds" }))
+    let o = std.json.object()
+    o.push("operation", text(name))
+    o.push("parameters", list(parameters))
+    o.push("risk", risk.finish())
+    o.finish()
+}
+
+/// The service as the contract publishes it; `current` adds each flag's variant when it is known.
+priv fn describe(s: Service, current: Option<std.json.Value> = .None) -> std.json.Value {
+    let operations: Vec<std.json.Value> = []
+    for name in s.operations { operations.push(describe_operation(name)) }
+    let o = std.json.object()
+    o.push("service", text(s.service))
+    o.push("image_repository", match s.image_repository { .Some(r) => text(r), .None => std.json.Value.Null })
+    o.push("operations", list(operations))
+    if s.flags.len() > 0 {
+        let flags = std.json.object()
+        for (name, variants) in s.flags {
+            let allowed: Vec<std.json.Value> = []
+            for v in variants { allowed.push(text(v)) }
+            let offer = std.json.object()
+            offer.push("allowed", list(allowed))
+            if current is .Some(now) { offer.push("variant", sre.json.member(now, name) ?? std.json.Value.Null) }
+            flags.push(name, offer.finish())
+        }
+        o.push("flags", flags.finish())
+    }
+    o.finish()
+}
+
+/// A scalar's text. The catalog's plain `off`, `yes` and the like are booleans to its other
+/// readers, so they are not variant names here either.
+priv fn scalar(d: yaml.Doc, id: yaml.NodeId) -> str {
+    let s = d.as_str(id) ?? ""
+    if d.scalar_style(id) is .Plain {
+        if sre.json.one_of(s, ["yes", "Yes", "YES", "on", "On", "ON", "true", "True", "TRUE"]) { return "True" }
+        if sre.json.one_of(s, ["no", "No", "NO", "off", "Off", "OFF", "false", "False", "FALSE"]) { return "False" }
+        if sre.json.one_of(s, ["", "~", "null", "Null", "NULL"]) { return "None" }
+    }
+    s
+}
+
+/// The member `key` of a mapping, unless it is absent or null.
+priv fn child(d: yaml.Doc, id: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    match d.get(id, key) { .Some(found) if !d.is_null(found) => .Some(found), _ => .None }
+}
+
+priv fn load_catalog(source: str) -> Vec<Service> fails { CatalogError } {
+    let d = yaml.parse(source) catch { _ => fail CatalogError { why: "catalog is not readable YAML" } }
+    let root = d.root_id() ?? fail CatalogError { why: "catalog must be a v1 document" }
+    let version = match d.get(root, "schema_version") { .Some(id) => scalar(d, id), .None => "" }
+    if !(d.kind(root) is .Map) || version != "v1" { fail CatalogError { why: "catalog must be a v1 document" } }
+    let project = "self"
+    if child(d, root, "defaults") is .Some(defaults) {
+        if d.get(defaults, "compose_project") is .Some(id) { project = scalar(d, id) }
+    }
+    let out: Vec<Service> = []
+    let .Some(services) = child(d, root, "services") else { return out }
+    for i in 0..d.child_count(services) {
+        let raw = d.at(services, i) ?? fail CatalogError { why: "a service cannot be read" }
+        out.push(read_service_entry(d, raw, project, out)?)
+    }
+    out
+}
+
+priv fn read_service_entry(d: yaml.Doc, raw: yaml.NodeId, project: str, before: Vec<Service>) -> Service fails { CatalogError } {
+    let name = match d.get(raw, "service") { .Some(id) => scalar(d, id), .None => fail CatalogError { why: "a service has no name" } }
+    let operations: Vec<str> = []
+    if child(d, raw, "operations") is .Some(list) {
+        for i in 0..d.child_count(list) {
+            if d.at(list, i) is .Some(id) {
+                let operation = scalar(d, id)
+                if !sre.json.one_of(operation, OPERATIONS) { fail CatalogError { why: "service '$name' is duplicated or names an unknown operation" } }
+                if !operations.contains(operation) { operations.push(operation) }
+            }
+        }
+    }
+    for other in before { if other.service == name { fail CatalogError { why: "service '$name' is duplicated or names an unknown operation" } } }
+    operations.sort()
+    let repository: Option<str> = match child(d, raw, "image_repository") {
+        .Some(id) if !(d.as_str(id) ?? "").is_empty() => .Some(scalar(d, id))
+        _ => .None
+    }
+    if operations.contains("deployment.rollback") && repository is .None {
+        fail CatalogError { why: "service '$name' offers rollback without an image_repository" }
+    }
+    let flags: Vec<(str, Vec<str>)> = []
+    let usable = true
+    if child(d, raw, "flags") is .Some(map) {
+        let key = d.first_child(map)
+        while key is .Some(k) {
+            let value = d.next_sibling(k) ?? break
+            let variants: Vec<str> = []
+            for i in 0..d.child_count(value) { if d.at(value, i) is .Some(id) { variants.push(scalar(d, id)) } }
+            if !is_flag(scalar(d, k)) || variants.is_empty() { usable = false }
+            for v in variants { if !is_variant(v) { usable = false } }
+            flags.push((scalar(d, k), variants))
+            key = d.next_sibling(value)
+        }
+    }
+    if operations.contains("flag.set") != (flags.len() > 0) || !usable {
+        fail CatalogError { why: "service '$name' needs flags exactly when it offers flag.set" }
+    }
+    let own = match d.get(raw, "compose_project") { .Some(id) => scalar(d, id), .None => project.clone() }
+    Service {
+        compose_service: match d.get(raw, "compose_service") { .Some(id) => scalar(d, id), .None => name.clone() },
+        service: name,
+        compose_project: if own == "self" { .None } else { .Some(own) },
+        image_repository: repository,
+        operations,
+        flags,
+    }
+}
+
+test "a catalog that names an unknown operation, a rollback without images or loose flags is refused" {
+    for entry in [
+        "operations: [deployment.delete]",
+        "operations: [deployment.rollback]",
+        "operations: [flag.set]",
+        "operations: []\n    flags: {paymentFailure: [\"off\"]}",
+        "operations: [flag.set]\n    flags: {paymentFailure: []}",
+        "operations: [flag.set]\n    flags: {\"no flag\": [\"off\"]}",
+    ] {
+        assert (try load_catalog("schema_version: \"v1\"\nservices:\n  - service: a\n    $entry\n")).is_err()
+    }
+    assert (try load_catalog("schema_version: v2\nservices: []\n")).is_err()
+    assert load_catalog("schema_version: v1\nservices:\n  - service: a\n")?.len() == 1
+}

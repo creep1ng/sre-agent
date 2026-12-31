@@ -1,0 +1,224 @@
+/// The life of an investigation dispatch: claim the run, record the intent, investigate, record
+/// one outcome. Whatever fails, the run ends and a person can retry it.
+namespace sre.investigation
+
+/// One dispatch of a run. A verification is the run's second dispatch, with its own receipts.
+pub struct Dispatch {
+    pub incident_id: str
+    pub run_id: str
+    pub verifying: bool = false
+    /// The agent the dispatch acts as, once it is known.
+    pub agent: Option<str> = .None
+    pub notes: Vec<str> = []
+    pub bok_offered: Option<Vec<str>> = .None
+}
+
+pub fn Dispatch.id(d: Dispatch) -> str { if d.verifying { "${d.run_id}-verify" } else { d.run_id.clone() } }
+/// The state the dispatch's own events carry.
+pub fn Dispatch.state(d: Dispatch) -> str { if d.verifying { "verifying" } else { "investigating" } }
+pub fn Dispatch.note(mut d: Dispatch, note: str) { if !d.notes.contains(note) { d.notes.push(note.clone()) } }
+
+/// How a dispatch ended without moving its run.
+pub struct Ending {
+    pub status: str
+    pub reason: str
+    pub request_ids: Vec<str> = []
+    pub mcp_request_ids: Vec<str> = []
+    pub result_status: Option<str> = .None
+    pub diagnostic: Option<std.json.Value> = .None
+    /// The run was denied a capability: it ends as an escalation.
+    pub denied: bool = false
+    pub agent_principal_id: Option<str> = .None
+    pub turns: Vec<sre.incident.Turn> = []
+}
+
+priv fn unique(ids: [str]) -> Vec<std.json.Value> {
+    let seen: Vec<str> = []
+    for id in ids { if !seen.contains(id) { seen.push(id.clone()) } }
+    seen.map({ id => sre.doc.text(id) })
+}
+
+priv fn last(ids: Vec<str>) -> std.json.Value { if ids.is_empty() { .Null } else { sre.doc.text(ids[ids.len() - 1]) } }
+
+pub fn decision(d: Dispatch, now: sre.time.Ts, reason: str) -> sre.incident.DecisionDraft needs { std.sys.Random } fails { sql.Error } {
+    let who: std.json.Value = if d.agent is .Some(id) { sre.doc.object([("reference_version", sre.doc.text("1.0.0")), ("principal_id", sre.doc.text(id))]) } else { .Null }
+    sre.incident.DecisionDraft {
+        decision_id: sre.incident.mint("dec")?,
+        document: sre.doc.object([
+            ("actor", sre.doc.text(if d.agent is .None { "system" } else { "agent" })), ("actor_reference", who), ("decision_point", sre.doc.text("investigation_dispatch")),
+            ("reason", sre.doc.text(reason)), ("decided_at", sre.doc.text(now.isoformat())),
+        ]),
+        decided_at: now,
+    }
+}
+
+pub fn receipt(d: Dispatch, phase: str, e: Ending, now: sre.time.Ts, state: str, turn_id: Option<str>) -> sre.incident.EventDraft
+    needs { std.sys.Random } fails { sql.Error } {
+    let r = sre.doc.object([
+        ("dispatch_id", sre.doc.text(d.id())), ("phase", sre.doc.text(phase)), ("status", sre.doc.text(e.status)),
+        ("request_ids", sre.doc.list(unique(e.request_ids))), ("mcp_request_ids", sre.doc.list(unique(e.mcp_request_ids))),
+    ])
+    if !e.reason.is_empty() { sre.doc.set(mut r, "reason_code", sre.doc.text(e.reason)) }
+    if e.result_status is .Some(s) { sre.doc.set(mut r, "result_status", sre.doc.text(s)) }
+    if e.diagnostic is .Some(v) { sre.doc.set(mut r, "diagnostic", v) }
+    if e.agent_principal_id is .Some(id) { sre.doc.set(mut r, "agent_principal_id", sre.doc.text(id)) }
+    if phase == "outcome" {
+        if d.bok_offered is .Some(offered) { sre.doc.set(mut r, "bok_collections", sre.doc.list(offered.map({ o => sre.doc.text(o) }))) }
+        if !d.notes.is_empty() { sre.doc.set(mut r, "notes", sre.doc.list(d.notes.map({ n => sre.doc.text(n) }))) }
+    }
+    sre.incident.EventDraft {
+        event_id: sre.incident.mint("evt")?, kind: "dispatch_receipt", occurred_at: now, turn_id: turn_id.clone(),
+        payload: sre.doc.object([("state", sre.doc.text(state)), ("dispatch_receipt", r), ("request_id", last(e.request_ids))]),
+    }
+}
+
+pub fn ended_event(kind: str, state: str, patch: std.json.Value, reason: str, request_ids: Vec<str>, now: sre.time.Ts) -> sre.incident.EventDraft
+    needs { std.sys.Random } fails { sql.Error } {
+    let payload = sre.doc.object([("state", sre.doc.text(state)), ("run_patch", patch.clone())])
+    if !reason.is_empty() { sre.doc.set(mut payload, "reason_code", sre.doc.text(reason)) }
+    sre.doc.set(mut payload, "request_id", last(request_ids))
+    sre.incident.EventDraft { event_id: sre.incident.mint("evt")?, kind: kind.clone(), payload, occurred_at: now }
+}
+
+/// Whether the dispatch still owes its outcome: its intent is recorded and nothing ended it.
+priv fn owes_outcome(d: Dispatch) -> bool needs { sql.Db } fails { sql.Error } {
+    let known = sre.incident.receipts(d.run_id)?
+    !known.any({ r => sre.incident.receipt_is(r, d.id(), "outcome") }) && known.any({ r => sre.incident.receipt_is(r, d.id(), "intent") })
+}
+
+/// Records the outcome events of a dispatch that moved nothing, and ends its run. A dispatch
+/// already ended is left as it is.
+pub fn complete(d: Dispatch, dec: sre.incident.DecisionDraft, events: Vec<sre.incident.EventDraft>, run_patch: std.json.Value, turns: Vec<sre.incident.Turn>, patched: Option<(i64, std.json.Value)>)
+    needs { sql.Db } fails { sql.Error, sre.incident.Rejected } {
+    sql.tx { mut tx => provide { sql.InTx(tx.id()) } {
+        sre.incident.lock_run_sequence(d.run_id)?
+        let version = sre.incident.lock_incident_run(d.incident_id, d.run_id)?
+        if owes_outcome(d)? {
+            if patched is .Some(p) {
+                if p.0 != version { fail sre.incident.Rejected { why: .Stale } }
+                sre.incident.patch_incident(d.incident_id, version, p.1, dec.decided_at)?
+            }
+            sre.incident.patch_run(d.incident_id, d.run_id, run_patch)?
+            for t in turns { sre.incident.insert_turn(t)? }
+            sre.incident.record_events(d.incident_id, d.run_id, dec, events)?
+        }
+    } }?
+}
+
+/// Ends the run with the reason. An `unknown` outcome is never dispatched again in this run.
+pub fn finish(d: Dispatch, e: Ending) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, sre.incident.Rejected } {
+    let now = sre.time.now()
+    let patch = sre.incident.termination(if e.denied { "denied" } else { terminated_reason(e.reason, e.result_status ?? "") }, now)
+    let events: Vec<sre.incident.EventDraft> = [
+        receipt(d, "outcome", e, now, d.state(), .None)?,
+        ended_event(if e.denied { "escalation" } else { "run_terminated" }, d.state(), patch, e.reason, e.request_ids, now)?,
+    ]
+    let why = if e.denied { "authorization denied for a capability required by the objective" } else { "investigation dispatch outcome" }
+    complete(d, decision(d, now, why)?, events, patch, e.turns, .None)?
+}
+
+priv fn terminated_reason(reason: str, result_status: str) -> str {
+    if sre.json.one_of(result_status, ["needs_human", "max_steps", "invalid_output", "upstream_unavailable"]) { return result_status.clone() }
+    if reason == "mcp_discovery_transient" { "upstream_unavailable" } else { "needs_human" }
+}
+
+enum Claim { Claimed, Complete, Interrupted }
+
+/// Records the intent, or finds out what an earlier dispatch of the run left.
+priv fn claim(d: Dispatch, interrupted_reason: str) -> Claim needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, sre.incident.Rejected } {
+    let now = sre.time.now()
+    sql.tx { mut tx => provide { sql.InTx(tx.id()) } {
+        sre.incident.lock_run_sequence(d.run_id)?
+        let _ = sre.incident.lock_incident_run(d.incident_id, d.run_id)?
+        // A verification follows the run's finished investigation: only its receipts count.
+        let known = sre.incident.receipts(d.run_id)?
+        if d.verifying { known.retain({ r => sre.doc.str_at(r, "dispatch_id") == .Some(d.id()) }) }
+        if known.any({ r => sre.incident.receipt_is(r, d.id(), "outcome") }) { Claim.Complete } else if !known.is_empty() {
+            // Nothing resumes an interrupted dispatch: its run ends and a person retries.
+            let patch = sre.incident.termination("needs_human", now)
+            sre.incident.patch_run(d.incident_id, d.run_id, patch)?
+            let lost = Ending { status: "unknown", reason: interrupted_reason.clone() }
+            sre.incident.record_events(d.incident_id, d.run_id, decision(d, now, "interrupted investigation dispatch")?, [
+                receipt(d, "outcome", lost, now, d.state(), .None)?, ended_event("run_terminated", d.state(), patch, "", [], now)?,
+            ])?
+            Claim.Interrupted
+        } else {
+            let intent = Ending { status: "pending", reason: "" }
+            sre.incident.record_events(d.incident_id, d.run_id, decision(d, now, "investigation dispatch intent")?, [receipt(d, "intent", intent, now, d.state(), .None)?])?
+            Claim.Claimed
+        }
+    } }?
+}
+
+/// Runs one committed investigation run. A duplicate hand-off converges on the claim instead of
+/// starting a second investigation.
+pub fn dispatch(incident_id: str, run_id: str, verifying: bool = false)
+    needs { sql.Db, sre.Runtime, sre.Background, sre.incident.Flow, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let d = Dispatch { incident_id: incident_id.clone(), run_id: run_id.clone(), verifying }
+    attempt(mut d, "") catch { _ => {
+        std.sys.Stdio.eprintln("investigation_handoff_failed incident_id=$incident_id run_id=$run_id")
+        // If ending it fails too, the run stays `running` and the next startup's sweep ends it.
+        attempt(mut d, "investigator_failed") catch { _ => std.sys.Stdio.eprintln("investigation_end_failed incident_id=$incident_id run_id=$run_id") }
+    } }
+}
+
+/// With `end_reason`, ends a run nothing dispatches any more; a run another process still
+/// dispatches holds its lock and is left alone.
+priv fn attempt(mut d: Dispatch, end_reason: str)
+    needs { sql.Db, sre.Runtime, sre.Background, sre.incident.Flow, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, sre.incident.Rejected } {
+    let agent: Option<sre.gate.Caller> = if end_reason.is_empty() { sre.execution.configured_agent()? } else { .None }
+    if agent is .Some(a) { d.agent = .Some(a.principal.principal_id.clone()) }
+    // One open transaction holds the dispatch lock while the investigation runs, and lets it go
+    // if this process dies.
+    let holder = sql.Db.begin(.Deferred)?
+    defer { let _ = try sql.Db.rollback(holder) }
+    let name = "incident-investigation:${d.incident_id}:${d.run_id}"
+    let locked = provide { sql.InTx(holder) } { sql"SELECT pg_try_advisory_xact_lock(hashtextextended($name, 147))".scalar<bool>()? }
+    if !locked { return }
+    let claimed = claim(d, if end_reason.is_empty() { "producer_interrupted" } else { end_reason })?
+    if !(claimed is .Claimed) { return }
+    if !end_reason.is_empty() { return finish(d, Ending { status: "unknown", reason: end_reason.clone() })? }
+    let outcome = try run_claimed(mut d, agent)
+    if outcome.is_err() {
+        // Only the fact is logged: the failure may carry provider or tool content.
+        std.sys.Stdio.eprintln("investigation_dispatch_failed incident_id=${d.incident_id} run_id=${d.run_id}")
+        finish(d, Ending { status: "unknown", reason: "investigator_failed" })?
+    }
+}
+
+/// The dispatch could not reach an outcome of its own.
+@derive(Copy, Eq, Show)
+pub struct Failed {}
+
+priv fn run_claimed(mut d: Dispatch, agent: Option<sre.gate.Caller>)
+    needs { sql.Db, sre.Runtime, sre.Background, sre.incident.Flow, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    try {
+        let .Some(gateway) = Gateway.configured() else { return finish(d, Ending { status: "confirmed_failure", reason: "harness_not_configured" })? }
+        let .Some(a) = agent else {
+            return finish(d, Ending { status: "confirmed_failure", reason: "harness_identity_unavailable", agent_principal_id: agent_id(gateway)? })?
+        }
+        investigate_run(mut d, gateway, a)?
+    } catch { _ => fail Failed {} }
+}
+
+/// The configured identity even when it cannot run, so the cause can name it.
+pub fn agent_id(g: Gateway) -> Option<str> needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sql.Error } {
+    match sre.gate.authenticate(g.key)? { .Some(c) => .Some(c.principal.principal_id.clone()), .None => .None }
+}
+
+@derive(sql.Row)
+priv struct Interrupted { incident_id: str, run_id: str }
+
+/// At startup, ends every run whose dispatch lost its process. Nothing dispatches it again: a
+/// person retries with a new run.
+pub fn end_interrupted()
+    needs { sql.Db, sre.Runtime, sre.Background, sre.incident.Flow, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let rows = sql"SELECT r.incident_id, r.run_id FROM incident.runs r WHERE r.state->>'status' = 'running' AND EXISTS (SELECT 1 FROM incident.run_events e WHERE e.run_id = r.run_id AND e.kind = 'dispatch_receipt' AND e.payload->'dispatch_receipt'->>'phase' = 'intent') AND NOT EXISTS (SELECT 1 FROM incident.run_events e WHERE e.run_id = r.run_id AND e.kind = 'dispatch_receipt' AND e.payload->'dispatch_receipt'->>'phase' = 'outcome') ORDER BY r.run_id".query_as<Interrupted>() catch { e => {
+        std.sys.Stdio.eprintln("investigation_sweep_failed: $e")
+        return
+    } }
+    for r in rows {
+        let d = Dispatch { incident_id: r.incident_id.clone(), run_id: r.run_id.clone() }
+        attempt(mut d, "producer_interrupted") catch { _ => std.sys.Stdio.eprintln("investigation_sweep_failed run_id=${r.run_id}") }
+    }
+}

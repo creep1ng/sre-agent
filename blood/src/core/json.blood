@@ -1,0 +1,203 @@
+/// JSON the way the published contract needs it: canonical text for payload hashes, and strict
+/// readers for closed request bodies.
+namespace sre.json
+
+/// A closed body that does not match its contract. Routes answer it with their own refusal.
+@derive(Copy, Eq, Show)
+pub struct Invalid {}
+
+/// The body as a JSON value, or `None` for one that cannot be read as JSON.
+pub fn parse(body: [u8]) -> Option<std.json.Value> {
+    let read = try std.json.decode_value_bytes(body, std.json.MAX_VALUE_DEPTH)
+    move read.ok()
+}
+
+/// How a JSON text is written.
+@derive(Copy)
+priv struct Style { sorted: bool, spaced: bool, ascii: bool }
+
+/// Sorted keys, no spaces, ASCII only: what payload hashes are computed over.
+pub fn canonical(v: std.json.Value) -> str { written(v, Style { sorted: true, spaced: false, ascii: true }) }
+/// The same with other characters as they are, which content digests are computed over.
+pub fn canonical_utf8(v: std.json.Value) -> str { written(v, Style { sorted: true, spaced: false, ascii: false }) }
+/// `, ` and `: ` between members, ASCII only: the text prompts are written with.
+pub fn spaced(v: std.json.Value, sorted: bool = true) -> str { written(v, Style { sorted, spaced: true, ascii: true }) }
+/// The order written, no spaces, ASCII only.
+pub fn compact(v: std.json.Value) -> str { written(v, Style { sorted: false, spaced: false, ascii: true }) }
+/// The order written, spaced, keeping text as it is: what a model reads as facts.
+pub fn readable(v: std.json.Value) -> str { written(v, Style { sorted: false, spaced: true, ascii: false }) }
+
+priv fn written(v: std.json.Value, style: Style) -> str {
+    let out = std.bytes.Bytes.new()
+    push_value(mut out, v, style)
+    out.to_str() ?? ""
+}
+
+priv fn push_value(mut out: std.bytes.Bytes, v: std.json.Value, style: Style) {
+    let comma = if style.spaced { ", " } else { "," }
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Number(n) => out.push_str(n.text)
+        .Str(s) => push_text(mut out, s, style.ascii)
+        .List(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(comma) }
+                push_value(mut out, items.get(i), style)
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            // A repeated key keeps its last value, as a dictionary does.
+            let order: Vec<u64> = []
+            for i in 0..keys.len() {
+                let later = false
+                for j in i + 1..keys.len() { if keys.get(j) == keys.get(i) { later = true } }
+                if !later { order.push(i) }
+            }
+            if style.sorted { order.sort_by { a, b => keys.get(a).cmp(keys.get(b)) } }
+            out.push_byte('{')
+            for n in 0..order.len() {
+                if n > 0 { out.push_str(comma) }
+                push_text(mut out, keys.get(order[n]), style.ascii)
+                out.push_str(if style.spaced { ": " } else { ":" })
+                push_value(mut out, values.get(order[n]), style)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn push_unit(mut out: std.bytes.Bytes, unit: u32) {
+    out.push_str("\\u")
+    for shift in [12u32, 8u32, 4u32, 0u32] {
+        out.push_byte(std.enc.hex_digit_lower(((unit >> shift) & 15).to_u64()))
+    }
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, s: str, ascii: bool) {
+    out.push_byte('"')
+    for c in s.chars() {
+        let u: u32 = c
+        if u == 34 { out.push_str("\\\"") }
+        else if u == 92 { out.push_str("\\\\") }
+        else if u == 10 { out.push_str("\\n") }
+        else if u == 13 { out.push_str("\\r") }
+        else if u == 9 { out.push_str("\\t") }
+        else if u == 8 { out.push_str("\\b") }
+        else if u == 12 { out.push_str("\\f") }
+        else if u >= 32 && u < 127 { out.push_byte(u.to_u8()) }
+        else if u >= 127 && !ascii { let _ = out.push_scalar(u) }
+        else if u < 65536 { push_unit(mut out, u) }
+        else {
+            let rest = u - 65536
+            push_unit(mut out, 55296 + (rest >> 10))
+            push_unit(mut out, 56320 + (rest & 1023))
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Hex SHA-256 of the canonical text.
+pub fn sha256(v: std.json.Value) -> str { sha256_text(canonical(v)) }
+
+pub fn sha256_text(s: str) -> str { std.enc.hex_32(std.crypto.sha256(s)) }
+
+/// `value` as a JSON tree, through its own encoder.
+pub fn tree<T: std.Json>(value: T) -> std.json.Value {
+    parse(std.json.encode(value)) ?? std.json.Value.Null
+}
+
+pub fn one_of(s: str, options: [str]) -> bool {
+    for o in options { if o == s { return true } }
+    false
+}
+
+/// Fails unless `v` is an object whose keys are all in `known`.
+pub fn closed(v: std.json.Value, known: [str]) fails { Invalid } {
+    let .Object { keys, .. } = v else { fail Invalid {} }
+    for i in 0..keys.len() {
+        if !one_of(keys.get(i), known) { fail Invalid {} }
+    }
+}
+
+pub fn member(v: std.json.Value, key: str) -> Option<std.json.Value> { (try v.get(key)).ok() }
+
+/// A required string member.
+pub fn text(v: std.json.Value, key: str) -> str fails { Invalid } {
+    if member(v, key) is .Some(.Str(s)) { s.clone() } else { fail Invalid {} }
+}
+
+/// An optional string member: absent and `null` are both `None`.
+pub fn opt_text(v: std.json.Value, key: str) -> Option<str> fails { Invalid } {
+    match member(v, key) {
+        .None | .Some(.Null) => .None
+        .Some(.Str(s)) => .Some(s.clone())
+        _ => fail Invalid {}
+    }
+}
+
+/// An integer member, or `None` for `null`; a missing one is invalid.
+pub fn nullable_int(v: std.json.Value, key: str) -> Option<i64> fails { Invalid } {
+    match member(v, key) {
+        .Some(.Null) => .None
+        .Some(.Number(n)) => .Some(std.num.parse_i64(n.text) catch { _ => fail Invalid {} })
+        _ => fail Invalid {}
+    }
+}
+
+/// A list of strings.
+pub fn texts(v: std.json.Value, key: str) -> Vec<str> fails { Invalid } {
+    let .Some(.List(items)) = member(v, key) else { fail Invalid {} }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        if items.get(i) is .Str(s) { out.push(s.clone()) } else { fail Invalid {} }
+    }
+    out
+}
+
+/// Code points between `min` and `max`.
+pub fn sized(s: str, min: u64, max: u64) -> bool {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n >= min && n <= max
+}
+
+/// Whether a value counts as present: not null, false, zero or empty.
+pub fn truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false
+        .Bool(b) => b
+        .Number(n) => (std.num.parse_f64(n.text) catch { _ => 1.0 }) != 0.0
+        .Str(s) => !s.is_empty()
+        .List(_) | .Object { .. } => v.len() > 0
+    }
+}
+
+/// A scalar as text, the way published messages and journals spell it.
+pub fn spelled(v: std.json.Value) -> str {
+    match v {
+        .Str(s) => s.clone()
+        .Null => "None"
+        .Bool(b) => if b { "True" } else { "False" }
+        _ => compact(v)
+    }
+}
+
+test "canonical text sorts keys and escapes as Python's json.dumps does" {
+    let v = parse(r#"{"b": [1, true, null], "a": "é\n😀", "b": 2.50}"#) ?? std.json.Value.Null
+    assert canonical(v) == r#"{"a":"\u00e9\n\ud83d\ude00","b":2.50}"#
+}
+
+test "a closed body refuses an unknown key" {
+    let v = parse(r#"{"a": 1, "z": 2}"#) ?? std.json.Value.Null
+    assert (try closed(v, ["a"])).is_err()
+    assert (try closed(v, ["a", "z"])).is_ok()
+}
+
+test "a content digest keeps other characters as they are" {
+    let v = parse(r#"{"b": "\u0001\u007f", "a": "é😀"}"#) ?? std.json.Value.Null
+    assert canonical_utf8(v) == "{\"a\":\"é😀\",\"b\":\"\\u0001\u{7f}\"}"
+    assert spaced(v, false) == r#"{"b": "\u0001\u007f", "a": "\u00e9\ud83d\ude00"}"#
+}

@@ -1,0 +1,99 @@
+/// The protected audit record: opaque HMAC references, never the identifiers themselves.
+namespace sre.gate
+
+@derive(std.Json)
+pub struct AuditRef { pub algorithm: str, pub key_version: i64, pub digest: str }
+
+/// A domain-separated reference to `value`.
+pub fn reference(domain: str, value: str) -> AuditRef needs { sre.Runtime } {
+    AuditRef {
+        algorithm: "hmac-sha-256",
+        key_version: 1,
+        digest: sre.Runtime.audit_mac(std.bytes.of_str("sre-audit-v1\0$domain\0$value")),
+    }
+}
+
+@derive(std.Json)
+priv struct Identity {
+    principal_ref: AuditRef
+    principal_kind: str
+    principal_status: str
+    credential_ref: AuditRef
+    authenticated_at: str
+}
+
+@derive(std.Json)
+priv struct ResourceEvidence { resource_type: str, resource_ref: AuditRef }
+
+/// One audit row before it is written. JSON members are JSON text; `null` is JSON null, as every
+/// earlier row stores an absent member.
+pub struct Event {
+    pub event_id: str
+    pub occurred_at: sre.time.Ts
+    pub operation: str
+    pub action: str
+    pub stage: str
+    pub outcome: str
+    pub reason: Option<str>
+    pub denial: Option<str> = .None
+    pub status: u16
+    pub retryable: bool = false
+    pub latency_ms: i64
+    pub correlation: std.json.Value
+    pub identity: str = "null"
+    pub resource: str = "null"
+    pub model_alias_ref: str = "null"
+    pub policy_decision: str = "null"
+    pub routing: str = "null"
+    pub consumption: str = "null"
+    pub acceptance: str = "accepted"
+    pub result: str = "released"
+}
+
+priv const REDACTION: str = r#"{"policy_version":"redaction-1.0.0","result":"success","source_class":"none","categories":[],"match_count":0,"sink_eligible":false,"tool_schema_version":null}"#
+
+pub fn new_id() -> str needs { std.sys.Random } fails { sql.Error } {
+    let id = std.Uuid.v4() catch { _ => fail sql.Error.Internal }
+    id.text()
+}
+
+pub fn identity_json(c: Caller) -> str needs { sre.Runtime } {
+    std.json.encode(Identity {
+        principal_ref: reference("principal", c.principal.principal_id),
+        principal_kind: c.principal.kind.clone(),
+        principal_status: c.principal.status.clone(),
+        credential_ref: reference("credential", c.credential_id),
+        authenticated_at: c.authenticated_at.iso(),
+    })
+}
+
+pub fn resource_json(resource_type: str, value: str) -> str needs { sre.Runtime } {
+    std.json.encode(ResourceEvidence { resource_type: resource_type.clone(), resource_ref: reference("resource", value) })
+}
+
+/// The grant decision as evidence.
+pub fn decision_json(d: Decision) -> str needs { sre.Runtime } {
+    match d {
+        .Allow(grant) => "{\"decision\":\"allow\",\"reason_code\":\"grant_matched\",\"policy_ref\":null,\"grant_ref\":${std.json.encode(reference("grant", grant))}}"
+        .Deny(_) => r#"{"decision":"deny","reason_code":"no_matching_grant"}"#
+    }
+}
+
+/// `{request_id, <name>_ref...}`; the four references are always present, null when unknown.
+pub fn correlation(request_id: str, ids: [(str, str)]) -> std.json.Value needs { sre.Runtime } {
+    let o = std.json.object()
+    o.push("request_id", .Str(request_id.clone()))
+    for name in ["incident", "run", "task", "trace"] {
+        let value = std.json.Value.Null
+        for pair in ids { if pair.0 == name { value = sre.json.tree(reference("${name}_id", pair.1)) } }
+        o.push("${name}_ref", value)
+    }
+    o.finish()
+}
+
+/// Appends one event. Inside a transaction it commits or rolls back with it.
+pub fn append(e: Event) needs { sql.Db } fails { sql.Error } {
+    let correlation = std.json.encode(e.correlation)
+    let status = e.status.to_i64()
+    let _ = sql"INSERT INTO audit_events (event_id, occurred_at, operation, action, stage, outcome, reason_code, authorization_denial_cause, response_status, retryable, latency_ms, correlation, identity, resource, model_alias_ref, policy_decision, routing, consumption, untrusted_input, redaction, content_state, redacted_content, authoritative_acceptance, ordinary_result, exporter_result) VALUES (${e.event_id}, ${e.occurred_at}, ${e.operation}, ${e.action}, ${e.stage}, ${e.outcome}, ${e.reason}, ${e.denial}, $status, ${e.retryable}, ${e.latency_ms}, $correlation, ${e.identity}, ${e.resource}, ${e.model_alias_ref}, ${e.policy_decision}, ${e.routing}, ${e.consumption}, 'null', $REDACTION, 'absent', 'null', ${e.acceptance}, ${e.result}, 'not_attempted')".exec()?
+}

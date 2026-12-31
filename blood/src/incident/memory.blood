@@ -1,0 +1,119 @@
+/// Incident memory: closed incidents recalled when a new investigation of the service starts.
+namespace sre.incident
+
+pub const RECALL_CONTENT: u64 = 2000
+priv const MAX_CONTENT: u64 = 6000
+priv const RECALL_LIMIT: i64 = 3
+
+@derive(sql.Row)
+pub struct Memory {
+    pub memory_id: str
+    pub incident_id: str
+    pub postmortem_id: str
+    pub postmortem_version: i64
+    pub close_event_id: str
+    pub service: str
+    pub signal: Option<str>
+    pub content: str
+    pub indexed_at: sre.time.Ts
+}
+
+priv fn trimmed(v: std.json.Value, key: str) -> str { (sre.doc.str_at(v, key) ?? "").trim().clone() }
+
+/// At most `n` code points of `s`.
+pub fn cut(s: str, n: u64) -> str {
+    let out = ""
+    let left = n
+    for c in s.chars() {
+        if left == 0 { break }
+        left -= 1
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+/// What the next investigation reads: the alert, the cause and what fixed it.
+pub fn memory_content(state: std.json.Value, postmortem: std.json.Value) -> str {
+    let alert = sre.doc.object_at(state, "alert")
+    let strategy = sre.doc.object_at(state, "mitigation_strategy")
+    let cause = sre.doc.object_at(postmortem, "cause")
+    let steps: Vec<str> = []
+    for s in sre.doc.items_at(strategy, "steps") {
+        if s is .Str(step) && !step.trim().is_empty() { steps.push(step.trim().clone()) }
+    }
+    let plan = "Mitigation approved: ${trimmed(strategy, "description")}"
+    if !steps.is_empty() { plan.push(" Steps: ${std.text.join(steps, "; ")}") }
+    let lines: Vec<str> = [
+        "Incident ${trimmed(state, "incident_id")} on ${trimmed(alert, "service")}, closed.",
+        "Alert: ${trimmed(alert, "summary")}",
+        "Cause (${trimmed(cause, "certainty")}): ${trimmed(cause, "statement")}",
+        plan,
+        "Postmortem strategy: ${trimmed(postmortem, "strategy")}",
+        "Verification: ${trimmed(postmortem, "verification")}",
+        "Summary: ${trimmed(postmortem, "summary")}",
+    ]
+    lines.retain { l => !l.ends_with(": ") }
+    cut(std.text.join(lines, "\n"), MAX_CONTENT)
+}
+
+/// Runs of three or more lowercase letters or digits.
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let lower = s.lower()
+    for i in 0..=lower.len() {
+        let c: u8 = if i < lower.len() { lower.byte(i) } else { 32 }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { std.text.push_scalar(mut word, c.to_u32()) } else {
+            if word.len() >= 3 { out.push(word.clone()) }
+            word = ""
+        }
+    }
+    out
+}
+
+/// Any word of the signal or the alert, in websearch syntax. The service's own words are left
+/// out: every memory of the service would match them.
+pub fn recall_query(service: str, signal: Option<str>, summary: str) -> str {
+    let unique: Vec<str> = []
+    for w in words("${signal ?? ""} $summary") { if !unique.contains(w) { unique.push(w.clone()) } }
+    unique.truncate(40)
+    let skip = words(service)
+    unique.retain { w => w != "or" && !skip.contains(w) }
+    std.text.join(unique, " or ")
+}
+
+/// Indexes the approved postmortem version of a closing incident; a replay adds nothing.
+pub fn remember(state: std.json.Value, approval: std.json.Value, close_event_id: str, now: sre.time.Ts)
+    needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let postmortem_id = sre.doc.str_at(approval, "postmortem_id") ?? ""
+    let version = sre.doc.int_at(approval, "postmortem_version") ?? 0
+    let found = sql"SELECT content FROM incident.postmortem_revisions WHERE postmortem_id = $postmortem_id AND version = $version".scalar_opt<Json>()?
+    let postmortem = if found is .Some(j) { j.value.clone() } else { std.json.object().finish() }
+    let alert = sre.doc.object_at(state, "alert")
+    let signal = trimmed(sre.doc.object_at(alert, "origin"), "signal")
+    let kept: Option<str> = if signal.is_empty() { .None } else { .Some(signal) }
+    let _ = sql"INSERT INTO incident.incident_memories (memory_id, incident_id, postmortem_id, postmortem_version, close_event_id, service, signal, content, indexed_at) VALUES (${mint("mem")?}, ${sre.doc.str_at(state, "incident_id")}, $postmortem_id, $version, $close_event_id, ${trimmed(alert, "service")}, $kept, ${memory_content(state, postmortem)}, $now) ON CONFLICT (incident_id) DO NOTHING".exec()?
+}
+
+/// Closed incidents of exactly this service: the same signal first, then the alert's words.
+pub fn recall(service: str, signal: Option<str>, summary: str, incident_id: str) -> Vec<Memory>
+    needs { sql.Db } fails { sql.Error } {
+    let query = recall_query(service, signal, summary)
+    if query.is_empty() && (signal ?? "").is_empty() { return [] }
+    sql"SELECT m.memory_id, m.incident_id, m.postmortem_id, m.postmortem_version, m.close_event_id, m.service, m.signal, m.content, m.indexed_at FROM incident.incident_memories m JOIN incident.postmortem_revisions r ON r.postmortem_id = m.postmortem_id AND r.version = m.postmortem_version CROSS JOIN websearch_to_tsquery('english', $query) q WHERE m.service = $service AND m.incident_id <> $incident_id AND (to_tsvector('english', m.content) @@ q OR m.signal = CAST($signal AS text)) ORDER BY (m.signal IS NOT DISTINCT FROM CAST($signal AS text)) DESC, ts_rank_cd(to_tsvector('english', m.content), q) DESC, m.indexed_at DESC, m.memory_id LIMIT $RECALL_LIMIT".query_as<Memory>()?
+}
+
+/// The change log, newest first.
+pub fn memory_changes() -> Vec<Memory> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT memory_id, incident_id, postmortem_id, postmortem_version, close_event_id, service, signal, content, indexed_at FROM incident.incident_memories ORDER BY indexed_at DESC, memory_id LIMIT 100".query_as<Memory>()?
+}
+
+/// `prefix_` and sixteen random hex digits.
+pub fn mint(prefix: str) -> str needs { std.sys.Random } fails { sql.Error } {
+    let bytes = std.sys.Random.bytes(8) catch { _ => fail sql.Error.Internal }
+    "${prefix}_${std.enc.hex_str(bytes)}"
+}
+
+test "recall leaves out the service's own words and repeats none" {
+    assert recall_query("checkout-api", .Some("HighErrorRate"), "checkout errors: high error rate 5xx") == "higherrorrate or errors or high or error or rate or 5xx"
+}

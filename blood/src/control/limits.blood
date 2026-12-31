@@ -1,0 +1,115 @@
+/// The workspace's consumption policy: one row, replaced by compare-and-set on its version.
+namespace sre.control
+
+pub const LIMITS_GET: Operation = Operation { name: "consumption_limits.get", action: "admin.read", resource_id: "consumption_limits", challenged: true }
+pub const LIMITS_REPLACE: Operation = Operation { name: "consumption_limits.replace", action: "admin.write", resource_id: "consumption_limits", challenged: true }
+
+@derive(sql.Row)
+priv struct PolicyRow {
+    version: i64
+    incident_token_limit: Option<i64>
+    monthly_usd_limit: Option<str>
+    updated_at: sre.time.Ts
+}
+
+@derive(std.Json)
+priv struct PolicyView { version: i64, incident_token_limit: Option<i64>, monthly_usd_limit: Option<str>, updated_at: str }
+
+@derive(std.Json)
+priv struct PolicyBody { expected_version: i64, incident_token_limit: Option<i64>, monthly_usd_limit: Option<str> }
+
+priv fn policy_unavailable() -> sre.gate.Refused {
+    sre.gate.refusal(503, "policy_unavailable", "The consumption policy is unavailable.").retry().at("audit").stop()
+}
+
+/// A decimal without the zeros that end its fraction: the column keeps twelve digits.
+priv fn plain_decimal(text: str) -> str {
+    if !text.contains(".") { return text.clone() }
+    let end = text.len()
+    while text.byte(end - 1) == '0' { end -= 1 }
+    if text.byte(end - 1) == '.' { end -= 1 }
+    text[0..end].clone()
+}
+
+priv fn policy_json(r: PolicyRow) -> std.json.Value {
+    let monthly: Option<str> = match r.monthly_usd_limit { .Some(text) => .Some(plain_decimal(text)), .None => .None }
+    sre.json.tree(PolicyView { version: r.version, incident_token_limit: r.incident_token_limit, monthly_usd_limit: monthly, updated_at: r.updated_at.isoformat() })
+}
+
+/// `^(?:0|[1-9][0-9]{0,19})(?:\.[0-9]{1,12})?$`: what numeric(32,12) holds exactly.
+priv fn is_amount(s: str) -> bool {
+    let dot = s.find(".") catch { _ => s.len() }
+    let whole = s[0..dot].clone()
+    if whole.len() < 1 || whole.len() > 20 || !sre.vocabulary.all(whole, { c => digit(c) }) { return false }
+    if whole.len() > 1 && whole.byte(0) == '0' { return false }
+    if dot == s.len() { return true }
+    let fraction = s[dot + 1..].clone()
+    fraction.len() >= 1 && fraction.len() <= 12 && sre.vocabulary.all(fraction, { c => digit(c) })
+}
+
+pub fn get_limits(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let _ = admit(mut c, req, LIMITS_GET)?
+    let found = sql"SELECT version, incident_token_limit, monthly_usd_limit::text AS monthly_usd_limit, updated_at FROM consumption_limit_policies WHERE policy_id = 1".query_opt<PolicyRow>()?
+    http.Response.json(200, policy_json(found ?? fail policy_unavailable()))
+}
+
+priv fn policy_body(raw: std.json.Value) -> PolicyBody fails { sre.json.Invalid } {
+    sre.json.closed(raw, ["expected_version", "incident_token_limit", "monthly_usd_limit"])?
+    must(sre.json.member(raw, "monthly_usd_limit") is .Some(_))?
+    let b = PolicyBody {
+        expected_version: sre.json.nullable_int(raw, "expected_version")? ?? fail sre.json.Invalid {},
+        incident_token_limit: sre.json.nullable_int(raw, "incident_token_limit")?,
+        monthly_usd_limit: sre.json.opt_text(raw, "monthly_usd_limit")?,
+    }
+    must(b.expected_version >= 0 && (b.incident_token_limit ?? 0) >= 0 && is_amount(b.monthly_usd_limit ?? "0"))?
+    b
+}
+
+pub fn replace_limits(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sql.Error } {
+    // A body that is absent or not JSON is answered before the operation starts, and not audited.
+    let sent = sre.detail.body(req) catch {
+        sre.detail.Unread { response } => {
+            c.settled = .Some(response.status)
+            return response
+        }
+    }
+    let .Some(raw) = sent else {
+        c.settled = .Some(422)
+        return sre.detail.answer([sre.detail.missing(["body"], .Null)])
+    }
+    let key = idempotency_key(req)?
+    let b = policy_body(raw) catch { _ => fail invalid() }
+    let a = admit(mut c, req, LIMITS_REPLACE)?
+    let bound = sre.gate.Binding { status: 200, ..sre.gate.binding(a, "PUT", "/v1/consumption-limits", key, sre.json.sha256(sre.json.tree(b)), "workspace") }
+    let payload: std.json.Value = try {
+        sql.tx { mut tx => provide { sql.InTx(tx.id()) } { replace_once(mut c, bound, b)? } }?
+    } catch {
+        sre.gate.KeyConflict {} => fail idempotency_conflict()
+        e => fail e
+    }
+    http.Response.json(200, payload)
+}
+
+priv fn replace_once(mut c: sre.gate.Call, bound: sre.gate.Binding, b: PolicyBody) -> std.json.Value
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sre.gate.KeyConflict, sql.Error } {
+    if bound.claim()? is .Some(replay) {
+        record(mut c, LIMITS_REPLACE, replay.status)?
+        return replay.payload.clone()
+    }
+    let held = sql"SELECT version FROM consumption_limit_policies WHERE policy_id = 1 FOR UPDATE".scalar_opt<i64>()? ?? fail policy_unavailable()
+    if held != b.expected_version || held == std.i64.MAX { fail status_conflict() }
+    let row = sql"UPDATE consumption_limit_policies SET version = version + 1, incident_token_limit = ${b.incident_token_limit}, monthly_usd_limit = ${b.monthly_usd_limit}, updated_at = ${sre.time.now()} WHERE policy_id = 1 RETURNING version, incident_token_limit, monthly_usd_limit::text AS monthly_usd_limit, updated_at".returning_one<PolicyRow>()?
+    let payload = policy_json(row)
+    bound.remember(payload)?
+    record(mut c, LIMITS_REPLACE, 200)?
+    payload
+}
+
+test "a monthly limit loses only the zeros that end its fraction" {
+    assert plain_decimal("100.000000000000") == "100" && plain_decimal("10.500000000000") == "10.5"
+    assert plain_decimal("0.000000000000") == "0" && plain_decimal("100") == "100"
+    assert is_amount("0") && is_amount("0.10") && is_amount("12345678901234567890.123456789012")
+    assert !is_amount("01") && !is_amount(".5") && !is_amount("1.") && !is_amount("1e3") && !is_amount("-1") && !is_amount("1.1234567890123")
+}

@@ -1,0 +1,273 @@
+/// The incident plane's routes (ids 600 to 699). None is audited; a storage failure is a
+/// retryable 503.
+namespace sre.incident
+
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let work = http.BodyPlan.Worker {}
+    b.add_with_plan(.Get, "/v1/incidents", 600, work)?
+    b.add_with_plan(.Get, "/v1/incidents/{incident_id}", 601, work)?
+    b.add_with_plan(.Get, "/v1/incidents/{incident_id}/timeline", 602, work)?
+    b.add_with_plan(.Get, "/v1/incidents/{incident_id}/snapshot", 603, work)?
+    b.add_with_plan(.Get, "/v1/incidents/{incident_id}/runs/{run_id}", 604, work)?
+    b.add_with_plan(.Get, "/v1/incidents/{incident_id}/runs/{run_id}/events", 605, work)?
+    b.add_with_plan(.Get, "/v1/incidents/{incident_id}/runs/{run_id}/context", 606, work)?
+    b.add_with_plan(.Post, "/v1/incidents/{incident_id}/runs", 607, work)?
+    b.add_with_plan(.Post, "/v1/incidents/{incident_id}/runs/{run_id}/commands", 608, work)?
+    b.add_with_plan(.Put, "/v1/incidents/{incident_id}/postmortem", 609, work)?
+    b.add_with_plan(.Post, "/v1/incidents/{incident_id}/postmortem/reviews", 610, work)?
+    b.add_with_plan(.Get, "/v1/incidents/{incident_id}/postmortem", 611, work)?
+    b.add_with_plan(.Get, "/v1/incident-memory/changes", 612, work)?
+    b.add_with_plan(.Get, "/v1/action-catalog", 613, work)?
+}
+
+pub fn unavailable() -> sre.gate.Refusal {
+    sre.gate.refusal(503, "storage_unavailable", "Incident storage is temporarily unavailable.").retry_in("5")
+}
+pub fn invalid() -> sre.gate.Refused { sre.gate.refusal(422, "validation_error", "The request is invalid.").stop() }
+pub fn incident_not_found() -> sre.gate.Refused { sre.gate.refusal(404, "incident_not_found", "The requested incident was not found.").stop() }
+pub fn run_not_found() -> sre.gate.Refused { sre.gate.refusal(404, "run_not_found", "The requested incident run was not found.").stop() }
+
+priv fn denied(message: str) -> sre.gate.Refusals {
+    let unauthenticated = sre.gate.unauthenticated()
+    unauthenticated.message = "Authentication is required."
+    sre.gate.Refusals { denied: sre.gate.refusal(403, "not_authorized", message), unavailable: .Some(unavailable()), unauthenticated, audit_unavailable: sre.gate.audit_unavailable() }
+}
+
+/// Admits a caller to an action on the pinned workflow.
+pub fn admit(mut c: sre.gate.Call, req: http.Request, action: str, refused: str) -> sre.gate.Admitted
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    c.admit(req, on_workflow(action), denied(refused))?
+}
+
+priv fn on_workflow(action: str) -> sre.gate.Scope {
+    let scope = sre.gate.scope(action, "incident_workflow", WORKFLOW_ID)
+    scope.pinned = true
+    scope
+}
+
+priv const NO_READ: str = "The principal is not authorized to read this incident."
+
+pub fn answer(route: u32, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, sre.Background, Flow, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let request_id = sre.gate.new_id() catch { _ => return unavailable().response("") }
+    let call = sre.gate.Call.open(request_id)
+    let outcome: Result<http.Response, sre.gate.Refusal> = try {
+        .Ok(match route {
+            600 => list_incidents(mut call, req)?
+            601 => incident_detail(mut call, req)?
+            602 | 605 => timeline(mut call, req, route == 605)?
+            603 => snapshot(mut call, req)?
+            604 => run_state(mut call, req)?
+            606 => run_context(mut call, req)?
+            607 => start(mut call, req)?
+            608 => command(mut call, req)?
+            609 => write_postmortem(mut call, req)?
+            610 => add_review(mut call, req)?
+            611 => read_postmortem(mut call, req)?
+            613 => action_catalog(mut call, req)?
+            _ => read_memory(mut call, req)?
+        })
+    } catch {
+        sre.gate.Refused { why } => .Err(why)
+        Unreadable.Unsupported => .Err(invalid().why)
+        Unreadable.MissingDecision => .Err(unavailable())
+        e => {
+            std.sys.Stdio.eprintln("incident storage failed: $e")
+            .Err(unavailable())
+        }
+    }
+    let (response, _) = call.end(move outcome)
+    response
+}
+
+priv fn action_catalog(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, http.Client, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let _ = admit(mut c, req, "run.read", NO_READ)?
+    http.Response.json(200, sre.execution.read_catalog()?).with_header("Cache-Control", "no-store")
+}
+
+/// The incident id of the path, and its run id when the path has one.
+priv fn path_ids(req: http.Request, with_run: bool) -> (str, str) fails { sre.gate.Refused } {
+    let incident_id = req.param(0) ?? ""
+    let run_id = if with_run { req.param(1) ?? "" } else { "" }
+    if !sre.vocabulary.is_identifier(incident_id) || (with_run && !is_run_id(run_id)) { fail invalid() }
+    (incident_id, run_id)
+}
+
+/// The last value of each query parameter; these routes ignore the ones they do not know.
+priv fn query(req: http.Request) -> Map<str, str> {
+    let out: Map<str, str> = []
+    for (name, value) in sre.wire.query_pairs(req) { out.insert(name.clone(), value.clone()) }
+    out
+}
+
+/// A page size within `1..=max`.
+priv fn page(q: Map<str, str>, fallback: i64, max: i64) -> i64 fails { sre.gate.Refused } {
+    let .Some(text) = q.lookup("limit") else { return fallback }
+    let digits = text.trim().clone()
+    let n = std.num.parse_i64(if digits.starts_with("+") { digits[1..].clone() } else { digits }) catch { _ => fail invalid() }
+    if n < 1 || n > max { fail invalid() }
+    n
+}
+
+priv fn existing(incident_id: str) -> Incident needs { sql.Db } fails { sre.gate.Refused, sql.Error } {
+    get_incident(incident_id)? ?? fail incident_not_found()
+}
+
+@derive(std.Json)
+priv struct IncidentPage { incidents: Vec<std.json.Value>, has_more: bool }
+
+priv fn list_incidents(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, Flow, std.sys.Clock } fails { sre.gate.Refused, sql.Error, Unreadable } {
+    let q = query(req)
+    let limit = page(q, 50, 100)?
+    let since: Option<sre.time.Ts> = if q.lookup("since") is .Some(text) { .Some(sre.time.parse(text) catch { _ => fail invalid() }) } else { .None }
+    let listed = q.lookup("status") ?? ""
+    if !sre.json.one_of(listed, ["", "open", "recent"]) { fail invalid() }
+    let _ = admit(mut c, req, "run.read", NO_READ)?
+    let excluded = std.json.encode(if listed == "open" { Flow.terminal_states() } else { [] })
+    let found = sql"SELECT * FROM incident.incidents WHERE NOT (state->>'state' IN (SELECT jsonb_array_elements_text($excluded::jsonb))) AND ($since::timestamptz IS NULL OR updated_at >= $since::timestamptz) ORDER BY updated_at DESC, incident_id LIMIT ${limit + 1}".query_as<Incident>()?
+    let has_more = found.len().to_i64() > limit
+    found.truncate(limit.to_u64())
+    let ids = std.json.encode(found.map({ i => i.incident_id.clone() }))
+    let runs = sql"SELECT DISTINCT ON (incident_id) * FROM incident.runs WHERE incident_id IN (SELECT jsonb_array_elements_text($ids::jsonb)) ORDER BY incident_id, created_at DESC, run_id DESC".query_as<Run>()?
+    let items: Vec<std.json.Value> = []
+    for i in found {
+        if project_list_item(i, runs.find({ r => r.incident_id == i.incident_id }))? is .Some(item) { items.push(item) }
+    }
+    http.Response.json(200, IncidentPage { incidents: items, has_more }).with_header("Cache-Control", "no-store")
+}
+
+priv fn incident_detail(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, Flow, std.sys.Clock } fails { sre.gate.Refused, sql.Error, Unreadable } {
+    let (incident_id, _) = path_ids(req, false)?
+    let _ = admit(mut c, req, "run.read", NO_READ)?
+    let i = existing(incident_id)?
+    http.Response.json(200, project_incident(i, list_runs(incident_id)?)?)
+}
+
+/// The run a query names, or the incident's latest.
+priv fn chosen_run(incident_id: str, run_id: Option<str>) -> Run needs { sql.Db } fails { sre.gate.Refused, sql.Error } {
+    if run_id is .Some(id) { return get_run(id, incident_id)? ?? fail run_not_found() }
+    let runs = list_runs(incident_id)?
+    if runs.is_empty() { fail sre.gate.refusal(404, "run_absent", "The incident has no runs yet.").stop() }
+    runs[runs.len() - 1].clone()
+}
+
+@derive(std.Json)
+priv struct Timeline { events: Vec<std.json.Value>, next_cursor: str, has_more: bool }
+
+priv fn timeline(mut c: sre.gate.Call, req: http.Request, one_run: bool) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error, Unreadable } {
+    let (incident_id, path_run) = path_ids(req, one_run)?
+    let q = query(req)
+    let run_id: Option<str> = if one_run { .Some(path_run) } else { q.lookup("run_id") }
+    if run_id is .Some(id) && !is_run_id(id) { fail invalid() }
+    let limit = page(q, 50, 200)?
+    let .Some(after) = parse_cursor(q.lookup("after")) else { fail sre.gate.refusal(422, "invalid_cursor", "The request is invalid.").stop() }
+    let _ = admit(mut c, req, "run.read", NO_READ)?
+    let _ = existing(incident_id)?
+    let run = chosen_run(incident_id, run_id)?
+    let stored = events_after(run.run_id, after, limit + 1)?
+    let has_more = stored.len().to_i64() > limit
+    stored.truncate(limit.to_u64())
+    let decisions: Map<str, std.json.Value> = []
+    let events: Vec<std.json.Value> = []
+    let watermark = after
+    for e in stored {
+        let id = sre.doc.str_at(e.payload.value, "decision_id") ?? ""
+        if !id.is_empty() && !decisions.contains(id) {
+            if stored_decision(id)? is .Some(document) { decisions.insert(id.clone(), document.clone()) }
+        }
+        events.push(project_event(e, decisions.lookup(id))?)
+        watermark = std.num.max(watermark, e.sequence)
+    }
+    http.Response.json(200, Timeline { events, next_cursor: cursor(watermark), has_more })
+}
+
+priv fn snapshot(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, Flow, std.sys.Clock } fails { sre.gate.Refused, sql.Error, Unreadable } {
+    let (incident_id, _) = path_ids(req, false)?
+    let run_id = query(req).lookup("run_id")
+    if run_id is .Some(id) && !is_run_id(id) { fail invalid() }
+    let _ = admit(mut c, req, "run.read", NO_READ)?
+    let _ = existing(incident_id)?
+    let run = chosen_run(incident_id, run_id)?
+    let .Some(s) = latest_snapshot(run.run_id)? else { fail sre.gate.refusal(404, "snapshot_absent", "No snapshot exists for this run yet.").stop() }
+    http.Response.json(200, project_snapshot(s)?)
+}
+
+@derive(sql.Row)
+priv struct RunWithCursor { run_id: str, incident_id: str, state: Json, version: i64, created_at: sre.time.Ts, updated_at: sre.time.Ts, last: i64 }
+
+/// A run and the sequence of the last event it reflects, read by one statement: a consumer that
+/// polls from it neither skips nor applies an event twice.
+pub fn consistent_run(run_id: str, incident_id: str) -> Option<(Run, i64)> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT r.run_id, r.incident_id, r.state, r.version, r.created_at, r.updated_at, COALESCE((SELECT max(e.sequence) FROM incident.run_events e WHERE e.run_id = r.run_id), -1) AS last FROM incident.runs r WHERE r.run_id = $run_id AND r.incident_id = $incident_id".query_opt<RunWithCursor>()?
+    match move row {
+        .Some(r) => .Some((Run { run_id: r.run_id, incident_id: r.incident_id, state: r.state, version: r.version, created_at: r.created_at, updated_at: r.updated_at }, r.last))
+        .None => .None
+    }
+}
+
+priv fn run_state(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, Flow, std.sys.Clock } fails { sre.gate.Refused, sql.Error, Unreadable } {
+    let (incident_id, run_id) = path_ids(req, true)?
+    let _ = admit(mut c, req, "run.read", NO_READ)?
+    let _ = existing(incident_id)?
+    let .Some((run, last)) = consistent_run(run_id, incident_id)? else { fail run_not_found() }
+    http.Response.json(200, project_run_state(run, last)?)
+}
+
+/// The members of `item` that `fields` allows, or `None` when it is not an object.
+priv fn allowed(item: std.json.Value, fields: [str]) -> Option<std.json.Value> {
+    if !sre.doc.is_object(item) { return .None }
+    let o = std.json.object()
+    for f in fields { if sre.doc.get(item, f) is .Some(v) { o.push(f, v) } }
+    .Some(o.finish())
+}
+
+priv fn allowed_items(state: std.json.Value, key: str, fields: [str]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for item in sre.doc.items_at(state, key) { if allowed(item, fields) is .Some(kept) { out.push(kept.clone()) } }
+    sre.doc.list(out)
+}
+
+/// What a run sent to the model, the replies and the reasoning recorded from them. It is not a
+/// safe projection, so its own action guards it.
+priv fn run_context(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let (incident_id, run_id) = path_ids(req, true)?
+    let _ = admit(mut c, req, "run.read_context", NO_READ)?
+    let _ = existing(incident_id)?
+    if get_run(run_id, incident_id)? is .None { fail run_not_found() }
+    let turns: Vec<std.json.Value> = []
+    for t in list_turns(run_id)? {
+        let o = std.json.object()
+        o.push("turn_id", sre.doc.text(t.turn_id))
+        o.push("task_id", sre.doc.opt(t.task_id))
+        o.push("sequence", sre.doc.int(t.sequence))
+        for field in ["assembled_input", "model_output", "tool_invocation", "request_id"] { o.push(field, sre.doc.get(t.content.value, field) ?? .Null) }
+        o.push("occurred_at", sre.doc.text(t.occurred_at.iso()))
+        turns.push(o.finish())
+    }
+    let state = existing(incident_id)?.state.value.clone()
+    let strategy = allowed(sre.doc.get(state, "mitigation_strategy") ?? .Null, [
+        "mitigation_id", "description", "steps", "risk", "expected_effect", "verification_check", "approval_status", "execution_mode",
+        "based_on_hypothesis", "operation", "execution", "created_by", "created_at",
+    ])
+    let reasoning = sre.doc.object([
+        ("hypotheses", allowed_items(state, "hypotheses", [
+            "hypothesis_id", "statement", "confidence", "status", "supporting_evidence", "contradicting_evidence", "next_check", "created_by", "created_at",
+        ])),
+        ("evidence", allowed_items(state, "evidence", [
+            "evidence_id", "source", "tool", "datasource_uid", "query", "time_window", "summary", "collected_at", "request_id", "empty", "verdict", "finding",
+        ])),
+        ("mitigation_strategy", strategy ?? .Null),
+    ])
+    // Prompts and tool arguments never stay in a browser or proxy cache.
+    http.Response.json(200, sre.doc.object([
+        ("run_id", sre.doc.text(run_id)), ("incident_id", sre.doc.text(incident_id)), ("turns", sre.doc.list(turns)),
+        ("retrieved_at", sre.doc.text(sre.time.now().iso())), ("reasoning", reasoning),
+    ])).with_header("Cache-Control", "no-store")
+}

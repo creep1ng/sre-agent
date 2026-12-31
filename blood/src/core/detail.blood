@@ -1,0 +1,194 @@
+/// The framework's own answer to a request it cannot read, `{"detail": [..]}`. Routes with a typed
+/// body or typed path parameters give it before anything is authenticated or audited.
+namespace sre.detail
+
+/// A body that ends the request here, answered with `response`.
+pub struct Unread { pub response: http.Response }
+
+/// Where a JSON text stops being JSON: the character's index and what was expected there.
+@derive(Eq, Show)
+priv struct Fault { msg: str, at: u64 }
+
+/// How deep the search for a fault follows nested containers.
+priv const DEEPEST: u64 = 400
+
+/// One entry of `detail`.
+pub fn problem(kind: str, loc: [str], msg: str, input: std.json.Value, ctx: Option<std.json.Value> = .None) -> std.json.Value {
+    let places: Vec<str> = []
+    for part in loc { places.push(part.clone()) }
+    entry(kind, sre.json.tree(places), msg, input, ctx)
+}
+
+priv fn entry(kind: str, loc: std.json.Value, msg: str, input: std.json.Value, ctx: Option<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", .Str(kind.clone()))
+    o.push("loc", loc)
+    o.push("msg", .Str(msg.clone()))
+    o.push("input", input)
+    if ctx is .Some(facts) { o.push("ctx", facts) }
+    o.finish()
+}
+
+/// `{name: value}`, the facts a message was made from.
+pub fn fact(name: str, value: std.json.Value) -> Option<std.json.Value> {
+    let o = std.json.object()
+    o.push(name, value)
+    .Some(o.finish())
+}
+
+pub fn missing(loc: [str], input: std.json.Value) -> std.json.Value { problem("missing", loc, "Field required", input) }
+
+pub fn answer(problems: Vec<std.json.Value>) -> http.Response {
+    let o = std.json.object()
+    o.push("detail", sre.json.tree(problems))
+    http.Response.json(422, o.finish())
+}
+
+/// The request's body: `None` when it is empty or `null`. One that is not sent as JSON is its
+/// text, which no closed body accepts.
+pub fn body(req: http.Request) -> Option<std.json.Value> fails { Unread } {
+    let raw = req.body_bytes()
+    if raw.len() == 0 { return .None }
+    if !is_json(req.header("content-type") ?? "application/json") { return .Some(.Str(std.text.from_utf8_lossy(raw))) }
+    if sre.json.parse(raw) is .Some(value) { return if value is .Null { .None } else { .Some(value) } }
+    let text = std.text.from_utf8_slice(raw) catch { _ => fail unparsed() }
+    let found = try whole(text)
+    if found is .Err(fault) {
+        let loc = sre.json.parse("[\"body\",${fault.at}]") ?? std.json.Value.Null
+        fail Unread { response: answer([entry("json_invalid", loc, "JSON decode error", std.json.object().finish(), fact("error", .Str(fault.msg.clone())))]) }
+    }
+    // Text the strict reader refuses and a lenient one takes (`NaN`) fits no body either.
+    .Some(.Str(text))
+}
+
+priv fn unparsed() -> Unread {
+    Unread { response: http.Response.text(400, r#"{"detail":"There was an error parsing the body"}"#).with_content_type("application/json") }
+}
+
+priv fn is_json(content_type: str) -> bool {
+    let end = content_type.find(";") catch { _ => content_type.len() }
+    let essence = std.text.ascii_lower_str(content_type[0..end].trim())
+    essence == "application/json" || (essence.starts_with("application/") && essence.ends_with("+json"))
+}
+
+priv fn whole(text: str) fails { Fault } {
+    let c: Vec<u32> = []
+    for ch in text.chars() {
+        let u: u32 = ch
+        c.push(u)
+    }
+    let at = blank(c, scan(c, blank(c, 0), 0)?)
+    if at < c.len() { fail Fault { msg: "Extra data", at } }
+}
+
+/// The character at `at`, or 0 past the end.
+priv fn peek(c: [u32], at: u64) -> u32 { if at < c.len() { c[at] } else { 0 } }
+
+priv fn blank(c: [u32], from: u64) -> u64 {
+    let at = from
+    while peek(c, at) == ' ' || peek(c, at) == '\t' || peek(c, at) == '\n' || peek(c, at) == '\r' { at += 1 }
+    at
+}
+
+priv fn is_word(c: [u32], at: u64, word: str) -> bool {
+    for i in 0..word.len() { if peek(c, at + i) != word.byte(i) { return false } }
+    true
+}
+
+/// The index after the value that starts at `at`.
+priv fn scan(c: [u32], at: u64, depth: u64) -> u64 fails { Fault } {
+    if depth > DEEPEST { return c.len() }
+    let first = peek(c, at)
+    if first == '"' { return string(c, at)? }
+    if first == '{' { return object(c, at + 1, depth)? }
+    if first == '[' { return array(c, at + 1, depth)? }
+    for word in ["null", "true", "false", "NaN", "Infinity", "-Infinity"] { if is_word(c, at, word) { return at + word.len() } }
+    number(c, at)?
+}
+
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+priv fn number(c: [u32], from: u64) -> u64 fails { Fault } {
+    let at = if peek(c, from) == '-' { from + 1 } else { from }
+    if !is_digit(peek(c, at)) { fail Fault { msg: "Expecting value", at: from } }
+    if peek(c, at) == '0' { at += 1 } else { while is_digit(peek(c, at)) { at += 1 } }
+    if peek(c, at) == '.' && is_digit(peek(c, at + 1)) {
+        at += 1
+        while is_digit(peek(c, at)) { at += 1 }
+    }
+    if peek(c, at) == 'e' || peek(c, at) == 'E' {
+        let digits = if peek(c, at + 1) == '+' || peek(c, at + 1) == '-' { at + 2 } else { at + 1 }
+        if is_digit(peek(c, digits)) {
+            at = digits
+            while is_digit(peek(c, at)) { at += 1 }
+        }
+    }
+    at
+}
+
+priv fn string(c: [u32], from: u64) -> u64 fails { Fault } {
+    let at = from + 1
+    while at < c.len() {
+        let u = c[at]
+        if u == '"' { return at + 1 }
+        if u < 32 { fail Fault { msg: "Invalid control character at", at } }
+        if u != '\\' {
+            at += 1
+            continue
+        }
+        if at + 1 >= c.len() { break }
+        let escape = c[at + 1]
+        if escape == 'u' {
+            for i in at + 2..at + 6 {
+                let h = peek(c, i)
+                if !(is_digit(h) || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F')) { fail Fault { msg: r"Invalid \uXXXX escape", at: at + 1 } }
+            }
+            at += 6
+        } else {
+            if !(escape == '"' || escape == '\\' || escape == '/' || escape == 'b' || escape == 'f' || escape == 'n' || escape == 'r' || escape == 't') {
+                fail Fault { msg: r"Invalid \escape", at }
+            }
+            at += 2
+        }
+    }
+    fail Fault { msg: "Unterminated string starting at", at: from }
+}
+
+priv fn object(c: [u32], from: u64, depth: u64) -> u64 fails { Fault } {
+    let at = blank(c, from)
+    if peek(c, at) == '}' { return at + 1 }
+    loop {
+        if peek(c, at) != '"' { fail Fault { msg: "Expecting property name enclosed in double quotes", at } }
+        at = blank(c, string(c, at)?)
+        if peek(c, at) != ':' { fail Fault { msg: "Expecting ':' delimiter", at } }
+        at = blank(c, scan(c, blank(c, at + 1), depth + 1)?)
+        if peek(c, at) == '}' { return at + 1 }
+        if peek(c, at) != ',' { fail Fault { msg: "Expecting ',' delimiter", at } }
+        at = blank(c, at + 1)
+    }
+}
+
+priv fn array(c: [u32], from: u64, depth: u64) -> u64 fails { Fault } {
+    let at = blank(c, from)
+    if peek(c, at) == ']' { return at + 1 }
+    loop {
+        at = blank(c, scan(c, at, depth + 1)?)
+        if peek(c, at) == ']' { return at + 1 }
+        if peek(c, at) != ',' { fail Fault { msg: "Expecting ',' delimiter", at } }
+        at = blank(c, at + 1)
+    }
+}
+
+test "a fault is told where and as Python's reader tells it" {
+    let told: [(str, str, u64); 22] = [
+        ("{not json", "Expecting property name enclosed in double quotes", 1), ("{", "Expecting property name enclosed in double quotes", 1),
+        ("{\"a\"", "Expecting ':' delimiter", 4), ("{\"a\":", "Expecting value", 5), ("{\"a\":1", "Expecting ',' delimiter", 6),
+        ("{\"a\":1,}", "Expecting property name enclosed in double quotes", 7), ("[1,]", "Expecting value", 3), ("[1 2]", "Expecting ',' delimiter", 3),
+        ("nul", "Expecting value", 0), ("\"abc", "Unterminated string starting at", 0), (r#""a\x""#, r"Invalid \escape", 2),
+        (r#""a\u12""#, r"Invalid \uXXXX escape", 3), (r#""a\"#, "Unterminated string starting at", 0), ("\"a\nb\"", "Invalid control character at", 2),
+        ("{\"a\":1} x", "Extra data", 8), ("  x", "Expecting value", 2), ("01", "Extra data", 1), ("-", "Expecting value", 0), ("1.", "Extra data", 1),
+        ("{\"😀\":x}", "Expecting value", 5), (r#""\ud83d\u12""#, r"Invalid \uXXXX escape", 8), ("[", "Expecting value", 1),
+    ]
+    for t in told { assert (try whole(t.0)) == Result<(), Fault>.Err(Fault { msg: t.1.clone(), at: t.2 }) }
+    assert (try whole("{\"a\": [NaN, -1.5e3, {}, [ ] ]} ")).is_ok()
+}

@@ -1,0 +1,212 @@
+/// Telegram Bot API over long polling: no public URL, works behind NAT.
+///
+/// The bot token travels only in request paths; errors name the method and status, never the URL.
+namespace sre.chat
+
+/// Telegram shows at most 200 characters of a callback answer.
+priv const MAX_ANSWER: u64 = 200
+/// An update that fails this many times in a row is skipped, so it cannot hold back later ones.
+priv const MAX_UPDATE_ATTEMPTS: u64 = 5
+
+pub struct Bot { pub url: str, pub token: str }
+
+/// How a call that got no answer is named in the outbox.
+priv fn no_answer(e: http.ClientError) -> str {
+    match e {
+        .Request { kind: .Timeout { phase: .Connect }, .. } => "ConnectTimeout"
+        .Request { kind: .Timeout { .. }, .. } => "ReadTimeout"
+        .Request { kind: .Connect { .. }, .. } | .Request { kind: .Dns { .. }, .. } | .Request { kind: .Tls { .. }, .. } => "ConnectError"
+        .Request { kind: .BodyRead { .. }, .. } => "ReadError"
+        _ => "RemoteProtocolError"
+    }
+}
+
+/// One Bot API call. `wait` bounds each phase, in seconds.
+pub fn Bot.call(b: Bot, method: str, wait: u64, fields: std.json.Value) -> std.json.Value needs { http.Client } fails { Undelivered } {
+    let phase = wait * 1000
+    let req = http.ClientRequest.post("${b.url}/bot${b.token}/$method")
+        .with_json_body(std.json.encode(fields))
+        .with_timeout(http.ClientTimeout { connect_ms: phase, headers_ms: phase, total_ms: 0, idle_ms: phase })
+    let got = http.Client.execute(req) catch { e => fail Undelivered { why: "$method: ${no_answer(e)}" } }
+    let body = sre.json.parse(got.body) ?? std.json.object().finish()
+    if got.status != 200 || given(body, "ok") is .None {
+        let said = sre.json.member(body, "description") ?? .Str("")
+        // 400 (malformed, too long) and 403 (bot blocked) never succeed for that message; 401 and
+        // 404 mean a bad token, which the operator fixes, so those are retried.
+        fail Undelivered {
+            why: "$method: HTTP ${got.status} ${sre.json.spelled(said)}",
+            final: got.status == 400 || got.status == 403,
+            retry_after: match given(body, "parameters") {
+                .Some(p) => (sre.json.member(p, "retry_after") ?? std.json.Value.Null).as_f64()
+                .None => .None
+            },
+        }
+    }
+    sre.json.member(body, "result") ?? std.json.Value.Null
+}
+
+priv fn keyboard_json(keyboard: Vec<Vec<Button>>) -> std.json.Value {
+    let rows = std.buf.new<std.json.Value>()
+    for row in keyboard {
+        let buttons = std.buf.new<std.json.Value>()
+        for b in row {
+            let o = std.json.object()
+            o.push("text", .Str(b.text.clone()))
+            if b.data is .Some(data) { o.push("callback_data", .Str(data.clone())) }
+            if b.url is .Some(url) { o.push("url", .Str(url.clone())) }
+            buttons.push(o.finish())
+        }
+        rows.push(.List(move buttons))
+    }
+    let o = std.json.object()
+    o.push("inline_keyboard", .List(move rows))
+    o.finish()
+}
+
+/// Sends or edits a text with its buttons. Telegram refuses some addresses in a button (localhost,
+/// bare or private hosts): the link then travels as text, which the chat shows without a button.
+pub fn Bot.say(b: Bot, method: str, chat: i64, message: Option<i64>, text: str, keyboard: Vec<Vec<Button>>) -> std.json.Value
+    needs { http.Client, std.sys.Stdio } fails { Undelivered } {
+    b.call(method, 10, said(chat, message, text, keyboard)) catch { Undelivered { why, final, retry_after } => {
+        let words = text.clone()
+        let rest: Vec<Vec<Button>> = []
+        let linked = false
+        for row in keyboard {
+            let plain: Vec<Button> = []
+            for button in row {
+                match button.url {
+                    .Some(url) => {
+                        linked = true
+                        words.push("\nVer incidente: $url")
+                    }
+                    .None => plain.push(button.clone())
+                }
+            }
+            if plain.len() > 0 { rest.push(plain) }
+        }
+        if !linked || !std.text.ascii_lower_str(why).contains("url") { fail Undelivered { why, final, retry_after } }
+        std.sys.Stdio.eprintln("link button refused ($method); sending the link as text")
+        b.call(method, 10, said(chat, message, words, rest))?
+    } }
+}
+
+priv fn said(chat: i64, message: Option<i64>, text: str, keyboard: Vec<Vec<Button>>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("text", .Str(text.clone()))
+    o.push("chat_id", std.json.Value.from_i64(chat))
+    if message is .Some(id) { o.push("message_id", std.json.Value.from_i64(id)) }
+    if keyboard.len() > 0 { o.push("reply_markup", keyboard_json(keyboard)) }
+    o.finish()
+}
+
+/// Sends a message; the chat's id for it, which a later edit needs.
+pub fn Bot.send(b: Bot, chat: i64, text: str, keyboard: Vec<Vec<Button>>) -> i64 needs { http.Client, std.sys.Stdio } fails { Undelivered } {
+    let sent = b.say("sendMessage", chat, .None, text, keyboard)?
+    (sre.json.member(sent, "message_id") ?? std.json.Value.Null).as_i64() ?? fail Undelivered { why: "sendMessage: no message_id" }
+}
+
+/// Replaces a message's text and buttons; without a keyboard its buttons go away.
+pub fn Bot.edit(b: Bot, chat: i64, message: i64, text: str, keyboard: Vec<Vec<Button>>) needs { http.Client, std.sys.Stdio } fails { Undelivered } {
+    let _ = b.say("editMessageText", chat, .Some(message), text, keyboard) catch { Undelivered { why, final, retry_after } => {
+        // The tap that decided, or an earlier edit, already shows this text.
+        if !why.contains("message is not modified") { fail Undelivered { why, final, retry_after } }
+        std.json.Value.Null
+    } }
+}
+
+/// Who the bot is, which also proves its token.
+pub fn Bot.username(b: Bot) -> str needs { http.Client } fails { Undelivered } {
+    sre.json.spelled(sre.json.member(b.call("getMe", 10, std.json.object().finish())?, "username") ?? std.json.Value.Null)
+}
+
+priv fn number_in(v: std.json.Value, section: str, key: str) -> Option<i64> {
+    match v.get_view(section) { .Some(found) => (sre.json.member(found, key) ?? std.json.Value.Null).as_i64(), .None => .None }
+}
+
+priv fn handle_tap(bot: Bot, look: Look, query: std.json.Value)
+    needs { sql.Db, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Broken, sql.Error } {
+    let chat: Option<i64> = match query.get_view("message") { .Some(m) => number_in(m, "chat", "id"), .None => .None }
+    let data = match sre.json.member(query, "data") { .Some(d) => sre.json.spelled(d), .None => "" }
+    // The API carries the decision out; the outbox edits the message with what happened.
+    let answer = tap(look, chat, number_in(query, "from", "id"), data)?
+    let o = std.json.object()
+    o.push("callback_query_id", need(query, "id")?)
+    o.push("text", .Str(head(answer, MAX_ANSWER).0))
+    // A callback answered late expires; the decision itself is already recorded.
+    let _ = bot.call("answerCallbackQuery", 10, o.finish()) catch { Undelivered { why, .. } => {
+        std.sys.Stdio.eprintln("callback answer not shown: $why")
+        std.json.Value.Null
+    } }
+}
+
+priv fn handle_update(bot: Bot, look: Look, update: std.json.Value)
+    needs { sql.Db, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Broken, sql.Error } {
+    let id = need(update, "update_id")?.as_i64() ?? fail Broken { kind: "TypeError" }
+    if given(update, "message") is .Some(message) && message.get_view("chat") is .Some(chat) && message.get_view("text") is .Some(.Str(text)) {
+        let to = need(chat.to_owned(), "id")?.as_i64() ?? fail Broken { kind: "TypeError" }
+        receive(id, to, text, says(chat.to_owned(), "type", "private"), number_in(message, "from", "id"))?
+    }
+    // A replayed tap is a replayed command: the runtime decides it once.
+    if update.get_view("callback_query") is .Some(query) { handle_tap(bot, look, query.to_owned())? }
+}
+
+/// Answers updates until `stopping`. Telegram keeps an update until a later offset confirms it, so
+/// a restart replays unconfirmed ones; each update id is answered at most once.
+priv fn poll(bot: Bot, look: Look, seconds: u64, stopping: std.sync.Latch)
+    needs { sql.Db, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let offset = std.json.Value.Null
+    let failures: u64 = 0
+    while !stopping.try_wait() {
+        let allowed = std.buf.new<std.json.Value>()
+        for kind in ["message", "callback_query"] { allowed.push(.Str(kind.clone())) }
+        let o = std.json.object()
+        o.push("offset", offset)
+        o.push("timeout", std.json.Value.from_u64(seconds))
+        o.push("allowed_updates", .List(move allowed))
+        let got = try bot.call("getUpdates", seconds + 10, o.finish())
+        if stopping.try_wait() { return }
+        let updates = match got {
+            .Ok(v) => v.clone()
+            .Err(e) => {
+                std.sys.Stdio.eprintln("polling failed: ${e.why}")
+                let _ = stopping.wait_timeout(std.time.seconds(2))
+                continue
+            }
+        }
+        for i in 0..updates.len() {
+            let .Some(update) = updates.at_view(i) else { break }
+            let handled = try {
+                handle_update(bot, look, update.to_owned())?
+                true
+            } catch { _ => false }
+            if !handled {
+                failures += 1
+                if failures < MAX_UPDATE_ATTEMPTS {
+                    // Unconfirmed, the update comes back with the next poll.
+                    std.sys.Stdio.eprintln("update not stored; it will be read again")
+                    let _ = stopping.wait_timeout(std.time.seconds(2))
+                    break
+                }
+                std.sys.Stdio.eprintln("update skipped after $failures attempts")
+            }
+            offset = match number_of(update.to_owned()) { .Some(id) => std.json.Value.from_i64(id + 1), .None => offset }
+            failures = 0
+        }
+    }
+}
+
+priv fn number_of(update: std.json.Value) -> Option<i64> { (sre.json.member(update, "update_id") ?? std.json.Value.Null).as_i64() }
+
+/// Queues each day's digest once its hour has passed; a restart neither skips nor repeats it.
+priv fn daily_digest(hour: i64, name: str, stopping: std.sync.Latch) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let z = zone(name) catch { Broken { .. } => {
+        std.sys.Stdio.eprintln("no daily digest: the time zone is unknown")
+        return
+    } }
+    loop {
+        if due_today(z, hour, sre.time.now()) is .Some(due) && (try queue_digest(at_utc(due), name)) is .Err(_) {
+            std.sys.Stdio.eprintln("digest not queued")
+        }
+        if stopping.wait_timeout(std.time.seconds(60)) { return }
+    }
+}

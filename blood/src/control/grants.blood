@@ -1,0 +1,153 @@
+/// Grants: which principal may take which action on which resource.
+namespace sre.control
+
+pub const GRANTS_CREATE: Operation = Operation { name: "grants.create", action: "admin.write", resource_id: "grants", reason: .Some("grant_matched") }
+pub const GRANTS_LIST: Operation = Operation { name: "grants.list", action: "admin.read", resource_id: "grants", reason: .Some("grant_matched") }
+pub const GRANTS_REVOKE: Operation = Operation { name: "grants.revoke", action: "admin.write", resource_id: "grants", reason: .Some("grant_matched") }
+
+@derive(std.Json)
+priv struct GrantResource { resource_type: str, resource_id: str }
+
+@derive(std.Json)
+priv struct GrantBody { grant_id: str, principal_id: str, action: str, resource: GrantResource, effect: str }
+
+@derive(std.Json)
+priv struct GrantView {
+    grant_id: str
+    principal_id: str
+    action: str
+    resource: GrantResource
+    effect: str
+    status: str
+    created_at: sre.time.Ts
+}
+
+@derive(std.Json)
+priv struct GrantPage { items: Vec<GrantView>, limit: i64, truncated: bool }
+
+@derive(sql.Row)
+priv struct GrantRow {
+    grant_id: str
+    principal_id: str
+    action: str
+    resource_type: str
+    resource_id: str
+    effect: str
+    status: str
+    created_at: sre.time.Ts
+}
+
+priv fn grant_view(r: GrantRow) -> GrantView {
+    GrantView {
+        grant_id: r.grant_id.clone(),
+        principal_id: r.principal_id.clone(),
+        action: r.action.clone(),
+        resource: GrantResource { resource_type: r.resource_type.clone(), resource_id: r.resource_id.clone() },
+        effect: r.effect.clone(),
+        status: r.status.clone(),
+        created_at: r.created_at,
+    }
+}
+
+priv fn grant_body(raw: std.json.Value) -> GrantBody fails { sre.json.Invalid } {
+    sre.json.closed(raw, ["grant_id", "principal_id", "action", "resource", "effect"])?
+    let over = sre.json.member(raw, "resource") ?? fail sre.json.Invalid {}
+    sre.json.closed(over, ["resource_type", "resource_id"])?
+    let resource = GrantResource { resource_type: sre.json.text(over, "resource_type")?, resource_id: sre.json.text(over, "resource_id")? }
+    let g = GrantBody {
+        grant_id: sre.json.text(raw, "grant_id")?,
+        principal_id: sre.json.text(raw, "principal_id")?,
+        action: sre.json.text(raw, "action")?,
+        resource,
+        effect: sre.json.text(raw, "effect")?,
+    }
+    must(sre.vocabulary.is_identifier(g.grant_id) && sre.vocabulary.is_identifier(g.principal_id))?
+    must(sre.vocabulary.is_action(g.action) && g.effect == "allow")?
+    must(g.resource.resource_type == "administrative_control" || source_of(g.resource.resource_type) is .Some(_))?
+    must(sre.json.sized(g.resource.resource_id, 1, 200))?
+    g
+}
+
+pub fn create_grant(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sql.Error } {
+    let key = idempotency_key(req)?
+    let raw = body(req)?
+    let g = grant_body(raw) catch { _ => fail invalid() }
+    let a = admit(mut c, req, GRANTS_CREATE)?
+    let bound = sre.gate.binding(a, "POST", "/v1/grants", key, sre.json.sha256(sre.json.tree(g)), g.grant_id)
+    let made: Made = try {
+        sql.tx { mut tx => provide { sql.InTx(tx.id()) } { grant_once(mut c, bound, g)? } }?
+    } catch {
+        sre.gate.KeyConflict {} | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail idempotency_conflict()
+        sql.Error.UniqueViolation => fail repeated_grant(g.grant_id)?
+        e => fail e
+    }
+    made_response(mut c, made)
+}
+
+/// Names what a new grant repeats: its id, active or revoked, or else the active grant with the
+/// same principal, action and resource.
+priv fn repeated_grant(id: str) -> sre.gate.Refused needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT grant_id FROM grants WHERE grant_id = $id".scalar_opt<str>()? is .Some(_) {
+        return sre.gate.refusal(409, "grant_id_conflict", "A grant with this grant_id already exists, active or revoked.").stop()
+    }
+    sre.gate.refusal(409, "grant_conflict", "An active grant with this principal, action and resource already exists.").stop()
+}
+
+/// The new grant, audited in its transaction. A replay is answered before the target is looked
+/// at, so it holds after the principal or the resource changed.
+priv fn grant_once(mut c: sre.gate.Call, bound: sre.gate.Binding, g: GrantBody) -> Made
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sre.gate.KeyConflict, sql.Error } {
+    if bound.peek()? is .Some(prior) { return stored<GrantView>(prior)? }
+    let kind = g.resource.resource_type.clone()
+    let target = g.resource.resource_id.clone()
+    let holder = sql"SELECT status FROM principals WHERE principal_id = ${g.principal_id}".scalar_opt<str>()? ?? ""
+    if holder != "active" { fail not_found() }
+    // The catalog row, not the owner's: a grant may precede the activation of its MCP server.
+    let state = sql"SELECT status FROM resources WHERE resource_type = $kind AND resource_id = $target".scalar_opt<str>()? ?? ""
+    if state != "active" { fail not_found() }
+    if !admits(kind, g.action) { fail invalid() }
+    if bound.claim()? is .Some(replay) { return stored<GrantView>(replay)? }
+    let row = sql"INSERT INTO grants (grant_id, principal_id, action, resource_type, resource_id, effect, status, created_at) VALUES (${g.grant_id}, ${g.principal_id}, ${g.action}, $kind, $target, 'allow', 'active', ${sre.time.now()}) RETURNING grant_id, principal_id, action, resource_type, resource_id, effect, status, created_at".returning_one<GrantRow>()?
+    let payload = sre.json.tree(grant_view(row))
+    bound.remember(payload)?
+    record(mut c, GRANTS_CREATE, 201)?
+    Made { status: 201, payload }
+}
+
+pub fn list_grants(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let q = query(req, ["principal_id", "resource_id", "limit"])?
+    let limit = page_limit(q)?
+    let filter = match (q.lookup("principal_id"), q.lookup("resource_id")) {
+        (.Some(id), .None) if sre.vocabulary.is_identifier(id) => sql"principal_id = $id"
+        (.None, .Some(id)) if sre.vocabulary.is_identifier(id) => sql"resource_id = $id"
+        _ => fail invalid()
+    }
+    let _ = admit(mut c, req, GRANTS_LIST)?
+    let rows = sql"SELECT grant_id, principal_id, action, resource_type, resource_id, effect, status, created_at FROM grants WHERE $filter ORDER BY created_at DESC, grant_id DESC LIMIT ${limit + 1}".query_as<GrantRow>()?
+    let truncated = rows.len().to_i64() > limit
+    rows.truncate(limit.to_u64())
+    let items: Vec<GrantView> = []
+    for r in rows { items.push(grant_view(r)) }
+    http.Response.json(200, GrantPage { items, limit, truncated })
+}
+
+/// Revoking converges: a revoked grant stays revoked. The answer, found or not, is audited in the
+/// same transaction.
+pub fn revoke_grant(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sql.Error } {
+    let id = identifier(req, 0)?
+    let _ = admit(mut c, req, GRANTS_REVOKE)?
+    let found: bool = sql.tx { mut tx => provide { sql.InTx(tx.id()) } { revoke_once(mut c, id)? } }?
+    if !found { fail not_found() }
+    http.Response.no_content()
+}
+
+priv fn revoke_once(mut c: sre.gate.Call, id: str) -> bool
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sql.Error } {
+    let _ = sql"UPDATE grants SET status = 'revoked' WHERE grant_id = $id AND status = 'active'".exec()?
+    let found = sql"SELECT grant_id FROM grants WHERE grant_id = $id".scalar_opt<str>()? is .Some(_)
+    if found { record(mut c, GRANTS_REVOKE, 204)? } else { record(mut c, GRANTS_REVOKE, 404, .Some("resource_not_found"))? }
+    found
+}

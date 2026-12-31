@@ -1,0 +1,394 @@
+/// The deploy-executor: catalog reads and the named operations over docker-socket-proxy.
+///
+/// Every POST carries the gateway's signature, checked before anything else, and an
+/// `Idempotency-Key`. The key binds to the operation and the payload digest when execution starts,
+/// so a validation refusal leaves it free and a replay after an execution returns the stored result.
+namespace sre.executor
+
+priv const CONTRACT_VERSION: str = "1.0.0"
+
+priv const LIVE: u32 = 1
+priv const READY: u32 = 2
+priv const CATALOG: u32 = 3
+priv const SERVICE: u32 = 4
+priv const EXECUTIONS: u32 = 5
+priv const OPERATE: u32 = 6
+
+pub struct Settings {
+    pub catalog: Vec<Service>
+    pub docker_url: str
+    pub own_container: str
+    pub settle: f64
+    pub signing_key: Option<str>
+    pub signature_window: f64
+    pub flags_url: str
+    pub flags_token: str
+    pub changes_url: str
+    pub changes_key: str
+}
+
+/// What requests share besides the journal: whose turn it is, and what was learned once.
+pub shareable service Desk {
+    /// One request per key at a time: a double submission waits, then replays.
+    fn take_key(binding: str)
+    fn give_key(binding: str)
+    /// One operation per service at a time.
+    fn take_service(at: u64)
+    fn give_service(at: u64)
+    fn project() -> Option<str>
+    fn keep_project(name: str)
+    /// Hands a completed rollback over to be recorded as a change event.
+    fn announce(event: str)
+}
+
+/// Two keys in one lane only wait for each other; it does not happen to one key's own replays.
+priv const KEY_LANES: u64 = 1024
+
+priv layer Desk.Live(services: u64, changes: std.sync.Channel<str>): Desk {
+    let keys: Vec<std.sync.Semaphore> = lanes(KEY_LANES)
+    let turns: Vec<std.sync.Semaphore> = lanes(services)
+    let own: std.sync.Mutex<str> = std.sync.Mutex.new("")
+
+    fn take_key(binding: str) { keys[lane(binding)].acquire(1) }
+    fn give_key(binding: str) { keys[lane(binding)].release(1) }
+    fn take_service(at: u64) { turns[at].acquire(1) }
+    fn give_service(at: u64) { turns[at].release(1) }
+    fn project() -> Option<str> { own.with { mut p => if p.is_empty() { Option<str>.None } else { .Some(p.clone()) } } }
+    fn keep_project(name: str) { own.with { mut p => p = name.clone() } }
+    fn announce(event: str) { let _ = changes.send(event.clone()) }
+}
+
+priv fn lanes(n: u64) -> Vec<std.sync.Semaphore> {
+    let out: Vec<std.sync.Semaphore> = []
+    for _i in 0..n { out.push(std.sync.Semaphore.new(1)) }
+    out
+}
+
+priv fn lane(binding: str) -> u64 {
+    let digest = std.crypto.sha256(binding)
+    (digest[0].to_u64() * 256 + digest[1].to_u64()) % KEY_LANES
+}
+
+priv layer Exchange.Executor: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let work = http.BodyPlan.Worker {}
+        b.add_with_plan(.Get, "/health/live", LIVE, .Discard)?
+        b.add_with_plan(.Get, "/health/ready", READY, work)?
+        b.add_with_plan(.Get, "/v1/catalog", CATALOG, work)?
+        // An encoded slash is let in only to be answered as the unknown path it is.
+        let named = http.RoutePolicy { encoding: .Encoded, body_plan: work }
+        b.add(.Get, "/v1/services/{service}", SERVICE, named)?
+        b.add_with_plan(.Get, "/v1/executions", EXECUTIONS, work)?
+        b.add(.Post, "/v1/operations/{operation}", OPERATE, named)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(match meta.match_status {
+            200 => if req.method() is .Head { wrong_method("GET") } else { raw(200, r#"{"status":"ok"}"#) }
+            405 => wrong_method(req.allow.replace(", HEAD", ""))
+            _ => not_found()
+        })
+    }
+}
+
+priv fn raw(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+priv fn wrong_method(allow: str) -> http.Response { raw(405, r#"{"detail":"Method Not Allowed"}"#).with_header("Allow", allow) }
+
+priv fn not_found() -> http.Response { raw(404, r#"{"detail":"Not Found"}"#) }
+
+priv layer WorkerHandler.Executor(move c: Settings): http.WorkerHandler
+    needs { http.Client, Desk, Journal, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.method() is .Head { return .Reply(wrong_method("GET")) }
+        .Reply(match meta.route_id {
+            READY => ready(c)
+            CATALOG => http.Response.json(200, catalog_view(c))
+            SERVICE => match segment(req) {
+                .Some(name) => service_view(c, name) catch { f => fault_answer(f) }
+                .None => not_found()
+            }
+            EXECUTIONS => {
+                let o = std.json.object()
+                o.push("executions", list(Journal.results()))
+                http.Response.json(200, o.finish())
+            }
+            _ => match segment(req) {
+                .Some(name) => operate(c, name, req) catch { f => fault_answer(f) }
+                .None => not_found()
+            }
+        })
+    }
+}
+
+/// The route's one parameter, decoded; `None` when it holds a slash and so names no route.
+priv fn segment(req: http.Request) -> Option<str> {
+    let name = decoded(req.param(0) ?? "")
+    if name.is_empty() || name.contains("/") { .None } else { .Some(name) }
+}
+
+priv fn decoded(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+
+priv fn unavailable(dependency: str, reason: Option<str> = .None) -> http.Response {
+    let o = std.json.object()
+    o.push("status", text("unavailable"))
+    o.push("dependency", text(dependency))
+    if reason is .Some(why) { o.push("reason", text(why)) }
+    http.Response.json(503, o.finish())
+}
+
+/// Ready only with a key, a journal and whatever the catalog acts through. The answer names the
+/// dependency, never the transport error.
+priv fn ready(c: Settings) -> http.Response needs { http.Client, Journal } {
+    if c.signing_key is .None { return unavailable("signing_key") }
+    if Journal.problem() is .Some(p) { return unavailable("journal", .Some(p.reason)) }
+    let names: Vec<str> = []
+    if c.catalog.any({ s => uses_docker(s) }) {
+        if (try ping(c.docker_url)) is .Err(_) { return unavailable("docker") }
+        names.push("docker")
+    }
+    if c.catalog.any({ s => s.flags.len() > 0 }) {
+        if (try variants(c)) is .Err(_) { return unavailable("flags") }
+        names.push("flags")
+    }
+    let o = std.json.object()
+    o.push("status", text("ok"))
+    o.push("dependency", text(if names.is_empty() { "none" } else { std.text.join(names, ",") }))
+    http.Response.json(200, o.finish())
+}
+
+priv fn catalog_view(c: Settings) -> std.json.Value {
+    let services: Vec<std.json.Value> = []
+    for s in c.catalog { services.push(describe(s)) }
+    let o = std.json.object()
+    o.push("contract_version", text(CONTRACT_VERSION))
+    o.push("services", list(services))
+    o.finish()
+}
+
+priv fn service_view(c: Settings, name: str) -> http.Response
+    needs { http.Client, Desk, std.sys.Random } fails { Fault } {
+    let .Some(at) = c.catalog.find_index({ s => s.service == name }) else {
+        return refuse(404, "service_not_enrolled", "'$name' is not enrolled")?
+    }
+    let s = c.catalog[at].clone()
+    if !uses_docker(s) {
+        // A flag service has no container here: its view is each flag's current variant.
+        let view = with(describe(s, .Some(variants(c)?)), "container", std.json.Value.Null)
+        return http.Response.json(200, with(view, "available_tags", list([])))
+    }
+    let inspect = find_container(c, s)?
+    let tags: Vec<std.json.Value> = []
+    for tag in available_tags(c, s)? { tags.push(text(tag)) }
+    let view = with(describe(s), "container", container_view(inspect)?)
+    http.Response.json(200, with(view, "available_tags", list(tags)))
+}
+
+priv fn operate(c: Settings, operation: str, req: http.Request) -> http.Response
+    needs { http.Client, Desk, Journal, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Fault } {
+    let .Some(signing_key) = c.signing_key else {
+        return refuse(503, "signing_key_unconfigured", "DEPLOY_EXECUTOR_SIGNING_KEY is unset or a placeholder")?
+    }
+    // The signature comes first: an unsigned caller learns nothing, not even the operation.
+    let key = req.header("idempotency-key") ?? ""
+    let path = decoded(std.text.from_utf8_lossy(req.path()))
+    let refused = rejection(signing_key, c.signature_window, path, key, req.body_bytes(), req.header("x-executor-timestamp") ?? "", req.header("x-executor-signature") ?? "")
+    if refused is .Some(code) { return refuse(401, code, rejection_message(code))? }
+    if Journal.problem() is .Some(p) { return refuse(503, p.code, p.reason)? }
+    if !sre.json.one_of(operation, OPERATIONS) { return refuse(404, "operation_not_enrolled", "'$operation' is not an operation")? }
+    if !sre.vocabulary.is_idempotency_key(key) { return refuse(400, "invalid_idempotency_key", "Idempotency-Key must be 16-128 ASCII")? }
+    let .Some(payload) = sre.json.parse(req.body_bytes()) else {
+        return refuse(422, "contract_validation_failed", "the body must be a JSON object")?
+    }
+    let wrong = input_errors(operation, payload)
+    if !wrong.is_empty() { return refuse(422, "contract_validation_failed", wrong)? }
+    let name = sre.json.spelled(need(payload, "service")?)
+    let .Some(at) = c.catalog.find_index({ s => s.service == name }) else {
+        return refuse(404, "service_not_enrolled", "'$name' is not enrolled")?
+    }
+    if !c.catalog[at].operations.contains(operation) { return refuse(404, "operation_not_enrolled", "'$name' offers no $operation")? }
+    let digest = payload_digest(operation, payload)?
+    let binding = "$operation:${sre.json.sha256_text(key)}"
+    Desk.take_key(binding)
+    defer Desk.give_key(binding)
+    if Journal.find(binding) is .Some(record) { return replay(record, digest)? }
+    let parameters = std.json.object()
+    for p in parameters_of(operation) { parameters.push(p, need(payload, p)?) }
+    let e = Execution {
+        binding: binding.clone(),
+        payload_digest: digest,
+        id: "exe_${std.enc.hex_str(std.sys.Random.bytes(8) catch { _ => fail Fault.Crash })}",
+        operation: operation.clone(),
+        service: name,
+        parameters: parameters.finish(),
+        at: stamp_ms(sre.time.now(), "Z"),
+    }
+    run(c, at, e)?
+}
+
+/// SHA-256 over the validated input, its members sorted and spaced as `{"a": "x", "b": "y"}`.
+priv fn payload_digest(operation: str, payload: std.json.Value) -> str fails { Fault } {
+    let names: Vec<str> = ["service"]
+    for p in parameters_of(operation) { names.push(p.clone()) }
+    names.sort()
+    let parts: Vec<str> = []
+    for n in names { parts.push("\"$n\": \"${sre.json.spelled(need(payload, n)?)}\"") }
+    sre.json.sha256_text("{${std.text.join(parts, ", ")}}")
+}
+
+/// The answer of a key that already ran, or may have.
+priv fn replay(record: std.json.Value, digest: str) -> http.Response needs { std.sys.Random } fails { Fault } {
+    if record.get_view("payload_digest") is .Some(bound) && !is_text(bound, digest) {
+        return refuse(409, "idempotency_conflict", "the key was used with another payload")?
+    }
+    if !is_kind(record, "result") {
+        return refuse(409, "execution_unknown", "that attempt recorded no result")?
+    }
+    let status = need(record, "status")?.as_u64() ?? fail Fault.Crash
+    let response = need(record, "response")?
+    http.Response.json(status.to_u16(), if status == 200 { with(response, "replayed", .Bool(true)) } else { response })
+}
+
+priv fn run(c: Settings, at: u64, e: Execution) -> http.Response
+    needs { http.Client, Desk, Journal, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Fault } {
+    let started = std.sys.Clock.now()
+    let outcome = perform(c, at, e) catch { f => return failed(e, f)? }
+    let o = std.json.object()
+    o.push("execution_id", text(e.id))
+    o.push("operation", text(e.operation))
+    o.push("service", text(e.service))
+    o.push("parameters", e.parameters)
+    o.push("outcome", text(outcome.name))
+    o.push("replayed", .Bool(false))
+    o.push("before", outcome.before)
+    o.push("after", outcome.after)
+    o.push("executed_at", text(e.at))
+    o.push("duration_ms", number(((std.sys.Clock.now() - started) / 1_000_000).to_i64()))
+    let body = o.finish()
+    record_result(e, 200, body)?
+    if outcome.name == "rolled_back" && !c.changes_url.is_empty() && !c.changes_key.is_empty() {
+        let event = std.json.object()
+        event.push("source", text("deploy-executor"))
+        event.push("external_id", text(e.id))
+        event.push("kind", text("rollback"))
+        event.push("service", text(e.service))
+        event.push("version", need(outcome.after, "image")?)
+        Desk.announce(std.json.encode(event.finish()))
+    }
+    http.Response.json(200, body)
+}
+
+priv fn perform(c: Settings, at: u64, e: Execution) -> Outcome
+    needs { http.Client, Desk, Journal, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    Desk.take_service(at)
+    defer Desk.give_service(at)
+    let s = c.catalog[at].clone()
+    match e.operation {
+        "deployment.rollback" => rollback(c, s, e)?
+        "flag.set" => set_flag(c, s, e)?
+        _ => restart(c, s, e)?
+    }
+}
+
+/// Answers a failed operation. Once the key is bound the definitive failure is kept, so a replay
+/// never runs it again; a fault with no published form stays unrecorded and reads as unknown.
+priv fn failed(e: Execution, f: Fault) -> http.Response needs { Journal, std.sys.Random } fails { Fault } {
+    let .Some(known) = failure(f) else { fail f.clone() }
+    if f is .Unwritable { .. } { fail f.clone() }
+    let body = error_body(known)?
+    if Journal.find(e.binding) is .Some(record) && is_kind(record, "intent") {
+        record_result(e, known.status, body)?
+    }
+    error_answer(known, body)
+}
+
+priv fn record_result(e: Execution, status: u16, body: std.json.Value) needs { Journal } fails { Fault } {
+    let o = record_of(e, "result")
+    o.push("status", number(status.to_i64()))
+    o.push("response", body)
+    Journal.append(o.finish())?
+}
+
+/// Records each announced rollback after its answer went out. Best effort: the rollback already
+/// happened, and a missing record never fails it.
+priv fn record_changes(c: Settings, changes: std.sync.Channel<str>) needs { http.Client, std.sys.Stdio } {
+    while (try changes.recv()) is .Ok(event) {
+        let sent = try {
+            let req = http.ClientRequest.post("${c.changes_url}/v1/changes")
+                .with_json_body(event)
+                .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 10_000, total_ms: 0, idle_ms: 10_000 })
+                .with_header("Authorization", "Bearer ${c.changes_key}")?
+            http.Client.execute(req)?.is_ok()
+        } catch { _ => false }
+        if !sent { std.sys.Stdio.eprintln("rollback not recorded as a change event") }
+    }
+}
+
+priv fn setting(name: str, fallback: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? fallback.clone() }
+
+priv fn no_slash(url: str) -> str {
+    let out = url.clone()
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+priv fn read_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { CatalogError } {
+    let path = setting("DEPLOY_EXECUTOR_CATALOG", "/app/agent/executor/catalog.v1.yaml")
+    let source = std.sys.Fs.read_text(path) catch { _ => fail CatalogError { why: "$path cannot be read" } }
+    let bad = CatalogError { why: "DEPLOY_EXECUTOR_SETTLE_SECONDS and DEPLOY_EXECUTOR_SIGNATURE_WINDOW_SECONDS must be numbers" }
+    Settings {
+        catalog: load_catalog(source)?,
+        docker_url: no_slash(setting("DOCKER_API_URL", "http://docker-socket-proxy:2375")),
+        own_container: setting("HOSTNAME", ""),
+        settle: std.num.parse_f64(setting("DEPLOY_EXECUTOR_SETTLE_SECONDS", "30")) catch { _ => fail bad },
+        signing_key: usable_key(setting("DEPLOY_EXECUTOR_SIGNING_KEY", "")),
+        signature_window: std.num.parse_f64(setting("DEPLOY_EXECUTOR_SIGNATURE_WINDOW_SECONDS", "300")) catch { _ => fail bad },
+        flags_url: no_slash(setting("DEPLOY_EXECUTOR_FLAGS_URL", "")),
+        flags_token: setting("DEPLOY_EXECUTOR_FLAGS_TOKEN", ""),
+        changes_url: no_slash(setting("DEPLOY_EXECUTOR_CHANGES_URL", "")),
+        changes_key: setting("DEPLOY_EXECUTOR_CHANGES_API_KEY", ""),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
+        let c = read_settings() catch { CatalogError { why } => {
+            std.sys.Stdio.eprintln("the deploy-executor could not start: $why")
+            return 1
+        } }
+        let port = (std.num.parse_u64(setting("PORT", "8000")) catch { _ => 8000 }).to_u16()
+        // Every call is a write or guards one, so none rides a connection the daemon may have closed.
+        let outbound = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 }
+        try {
+            let changes = std.sync.Channel.unbounded<str>()
+            defer changes.release()
+            let workers = http.WorkerPool.new(http.WorkerConfig { workers: 16, offload: http.OffloadOptions { max_in_flight: 1024 } })?
+            defer workers.release()
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port })?
+            defer handle.release()
+            std.sys.Stdio.eprintln("deploy-executor listening on $port with ${c.catalog.len()} services")
+            let journal = setting("DEPLOY_EXECUTOR_JOURNAL", "/var/lib/deploy-executor/executions.jsonl")
+            provide { http.SseHub.None, http.DnsLookup, http.Client.Reactor(outbound), Journal.File(journal), Desk.Live(c.catalog.len(), changes), WorkerHandler.Executor(c.clone()) } {
+                scope {
+                    let run = fork { workers.run() }
+                    let recorder = fork { record_changes(c, changes) }
+                    provide { http.WorkerLane.FromPool(workers), Exchange.Executor, http.Ticker.None, http.PipeLane.None } {
+                        srv.run_on_signals(signals) catch { _ => std.sys.Stdio.eprintln("the server stopped with an error") }
+                    }
+                    workers.close()
+                    run.join_ok()
+                    changes.close()
+                    recorder.join_ok()
+                }
+            }
+            0
+        } catch { _ => { std.sys.Stdio.eprintln("the deploy-executor could not start; check PORT"); 1 } }
+    }
+}

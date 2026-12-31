@@ -1,0 +1,40 @@
+/// The formats every module shares. Values are contract strings and never change here alone.
+namespace sre.vocabulary
+
+@inline
+priv fn lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+@inline
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+@inline
+priv fn alnum(c: u8) -> bool { lower(c) || digit(c) || (c >= 'A' && c <= 'Z') }
+
+/// `^[a-z][a-z0-9_-]{2,63}$`: an incident, alert, principal, grant, credential or alias id.
+pub fn is_identifier(s: str) -> bool {
+    s.len() >= 3 && s.len() <= 64 && lower(s.byte(0)) && all(s, { c => lower(c) || digit(c) || c == '_' || c == '-' })
+}
+
+/// `^[a-z][a-z0-9_.:-]{1,63}$`
+pub fn is_action(s: str) -> bool {
+    s.len() >= 2 && s.len() <= 64 && lower(s.byte(0))
+        && all(s, { c => lower(c) || digit(c) || c == '_' || c == '.' || c == ':' || c == '-' })
+}
+
+/// `^sre_[A-Za-z0-9_-]{24,128}$`
+pub fn is_api_key(s: str) -> bool {
+    s.len() >= 28 && s.len() <= 132 && s.starts_with("sre_") && all(s, { c => alnum(c) || c == '_' || c == '-' })
+}
+
+/// `^[\x20-\x7E]{16,128}$`
+pub fn is_idempotency_key(s: str) -> bool {
+    s.len() >= 16 && s.len() <= 128 && all(s, { c => c >= 32 && c <= 126 })
+}
+
+pub fn all(s: str, ok: u8 -> bool) -> bool {
+    for i in 0..s.len() { if !ok(s.byte(i)) { return false } }
+    true
+}
+
+test "identifiers follow the published pattern" {
+    assert is_identifier("admin-human") && is_identifier("abc") && is_identifier("inc_01")
+    assert !is_identifier("ab") && !is_identifier("Admin") && !is_identifier("1abc") && !is_identifier("a b c")
+}

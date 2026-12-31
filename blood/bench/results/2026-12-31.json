@@ -1,0 +1,487 @@
+{
+ "32 connections: health and authentication": {
+  "load_before": 5.88525390625,
+  "connections": 32,
+  "seconds": 3,
+  "rounds": 3,
+  "servers": {
+   "python": {
+    "start_s": 2.882425789022818,
+    "idle_mb": 75.03872,
+    "loaded_mb": 77.78304
+   },
+   "python2": {
+    "start_s": 2.9536932060145773,
+    "idle_mb": 180.248576,
+    "loaded_mb": 222.388224
+   },
+   "blood": {
+    "start_s": 0.22104241797933355,
+    "idle_mb": 4.091904,
+    "loaded_mb": 8.265728
+   }
+  },
+  "scenarios": {
+   "live": {
+    "python": {
+     "rps": 15546.53,
+     "p50": 2.02,
+     "p99": 3.46,
+     "cpu_ms": 0.06427132148211609,
+     "spread": 0.08578698912233151,
+     "errors": []
+    },
+    "python2": {
+     "rps": 22911.58,
+     "p50": 1.25,
+     "p99": 2.67,
+     "cpu_ms": 0.08663724689515334,
+     "spread": 0.2880381885491965,
+     "errors": []
+    },
+    "blood": {
+     "rps": 133412.63,
+     "p50": 0.215,
+     "p99": 0.512,
+     "cpu_ms": 0.00747088624124314,
+     "spread": 0.026032692706829903,
+     "errors": []
+    }
+   },
+   "ready": {
+    "python": {
+     "rps": 200.08,
+     "p50": 151.63,
+     "p99": 233.04,
+     "cpu_ms": 4.652084577114427,
+     "spread": 0.03898440623750505,
+     "errors": []
+    },
+    "python2": {
+     "rps": 243.03,
+     "p50": 129.34,
+     "p99": 201.91,
+     "cpu_ms": 5.556507422402153,
+     "spread": 0.1640538205159857,
+     "errors": []
+    },
+    "blood": {
+     "rps": 26422.84,
+     "p50": 1.09,
+     "p99": 3.29,
+     "cpu_ms": 0.04519212946375251,
+     "spread": 0.2559993551033878,
+     "errors": []
+    }
+   },
+   "whoami": {
+    "python": {
+     "rps": 542.5,
+     "p50": 51.31,
+     "p99": 139.85,
+     "cpu_ms": 1.8477953431372556,
+     "spread": 0.14337327188940088,
+     "errors": []
+    },
+    "python2": {
+     "rps": 633.76,
+     "p50": 44.13,
+     "p99": 157.23,
+     "cpu_ms": 2.677746463547334,
+     "spread": 0.22295506185306735,
+     "errors": []
+    },
+    "blood": {
+     "rps": 5053.7,
+     "p50": 5.87,
+     "p99": 15.36,
+     "cpu_ms": 0.08528678583946736,
+     "spread": 0.26595365771612883,
+     "errors": []
+    }
+   }
+  }
+ },
+ "32 connections: reads": {
+  "load_before": 9.04541015625,
+  "connections": 32,
+  "seconds": 3,
+  "rounds": 3,
+  "servers": {
+   "python": {
+    "start_s": 2.532749595004134,
+    "idle_mb": 74.99776,
+    "loaded_mb": 82.714624
+   },
+   "python2": {
+    "start_s": 3.0263979489682242,
+    "idle_mb": 180.477952,
+    "loaded_mb": 232.812544
+   },
+   "blood": {
+    "start_s": 0.2403150600148365,
+    "idle_mb": 4.100096,
+    "loaded_mb": 20.451328
+   }
+  },
+  "scenarios": {
+   "incidents": {
+    "python": {
+     "rps": 122.18,
+     "p50": 235.25,
+     "p99": 477.83,
+     "cpu_ms": 8.231271739130431,
+     "spread": 0.07333442461941404,
+     "errors": []
+    },
+    "python2": {
+     "rps": 164.63,
+     "p50": 169.51,
+     "p99": 392.2,
+     "cpu_ms": 11.39817777777778,
+     "spread": 0.16825608941262235,
+     "errors": []
+    },
+    "blood": {
+     "rps": 1263.24,
+     "p50": 24.84,
+     "p99": 40.26,
+     "cpu_ms": 0.7653776315789473,
+     "spread": 0.04584243690826769,
+     "errors": []
+    }
+   },
+   "timeline": {
+    "python": {
+     "rps": 35.62,
+     "p50": 722.25,
+     "p99": 1400.0,
+     "cpu_ms": 28.26890654205609,
+     "spread": 0.11145423919146565,
+     "errors": []
+    },
+    "python2": {
+     "rps": 50.27,
+     "p50": 622.61,
+     "p99": 1410.0,
+     "cpu_ms": 35.56949006622516,
+     "spread": 0.26496916650089514,
+     "errors": []
+    },
+    "blood": {
+     "rps": 382.17,
+     "p50": 77.3,
+     "p99": 137.96,
+     "cpu_ms": 2.2693526220614815,
+     "spread": 0.06923620378365658,
+     "errors": []
+    }
+   },
+   "principals": {
+    "python": {
+     "rps": 97.13,
+     "p50": 299.49,
+     "p99": 557.2,
+     "cpu_ms": 10.369893835616429,
+     "spread": 0.00185318645114787,
+     "errors": []
+    },
+    "python2": {
+     "rps": 109.35,
+     "p50": 264.6,
+     "p99": 430.78,
+     "cpu_ms": 16.344063829787242,
+     "spread": 0.21984453589391867,
+     "errors": []
+    },
+    "blood": {
+     "rps": 1156.83,
+     "p50": 26.8,
+     "p99": 42.1,
+     "cpu_ms": 0.6636591050341827,
+     "spread": 0.11602396203417964,
+     "errors": []
+    }
+   }
+  }
+ },
+ "32 connections: model call and scrypt": {
+  "load_before": 9.453125,
+  "connections": 32,
+  "seconds": 3,
+  "rounds": 3,
+  "servers": {
+   "python": {
+    "start_s": 2.367162825015839,
+    "idle_mb": 74.97728,
+    "loaded_mb": 116.719616
+   },
+   "python2": {
+    "start_s": 3.0751240479876287,
+    "idle_mb": 179.654656,
+    "loaded_mb": 269.410304
+   },
+   "blood": {
+    "start_s": 0.2671785710263066,
+    "idle_mb": 4.091904,
+    "loaded_mb": 31.756288
+   }
+  },
+  "scenarios": {
+   "respond": {
+    "python": {
+     "rps": 80.22,
+     "p50": 365.46,
+     "p99": 619.71,
+     "cpu_ms": 12.49819087136929,
+     "spread": 0.2383445524806782,
+     "errors": []
+    },
+    "python2": {
+     "rps": 98.22,
+     "p50": 292.23,
+     "p99": 562.58,
+     "cpu_ms": 14.93460338983051,
+     "spread": 0.20291183058440243,
+     "errors": []
+    },
+    "blood": {
+     "rps": 697.39,
+     "p50": 44.69,
+     "p99": 77.6,
+     "cpu_ms": 0.745351145038168,
+     "spread": 0.02539468590028524,
+     "errors": []
+    }
+   },
+   "badkey": {
+    "python": {
+     "rps": 34.92,
+     "p50": 744.62,
+     "p99": 1360.0,
+     "cpu_ms": 47.562247619047625,
+     "spread": 0.11340206185567002,
+     "errors": []
+    },
+    "python2": {
+     "rps": 34.12,
+     "p50": 792.75,
+     "p99": 1510.0,
+     "cpu_ms": 48.159695238095225,
+     "spread": 0.03956623681125444,
+     "errors": []
+    },
+    "blood": {
+     "rps": 38.58,
+     "p50": 521.02,
+     "p99": 1520.0,
+     "cpu_ms": 42.81231896551724,
+     "spread": 0.050025920165889054,
+     "errors": [
+      "connect 0, read 0, write 0, timeout 1",
+      "connect 0, read 0, write 0, timeout 3"
+     ]
+    }
+   }
+  }
+ },
+ "1 connection": {
+  "load_before": 6.09033203125,
+  "connections": 1,
+  "seconds": 2,
+  "rounds": 3,
+  "servers": {
+   "python": {
+    "start_s": 2.5111302480218,
+    "idle_mb": 75.030528,
+    "loaded_mb": 99.84
+   },
+   "blood": {
+    "start_s": 0.2249139350024052,
+    "idle_mb": 4.07552,
+    "loaded_mb": 15.822848
+   }
+  },
+  "scenarios": {
+   "whoami": {
+    "python": {
+     "rps": 493.44,
+     "p50": 1.86,
+     "p99": 3.2,
+     "cpu_ms": 1.444152594099695,
+     "spread": 0.06446579118028524,
+     "errors": []
+    },
+    "blood": {
+     "rps": 2346.74,
+     "p50": 0.404,
+     "p99": 0.673,
+     "cpu_ms": 0.10755289462723863,
+     "spread": 0.06246963873288047,
+     "errors": []
+    }
+   },
+   "incidents": {
+    "python": {
+     "rps": 111.33,
+     "p50": 8.57,
+     "p99": 22.99,
+     "cpu_ms": 6.697434977578474,
+     "spread": 0.20282044372586006,
+     "errors": []
+    },
+    "blood": {
+     "rps": 541.38,
+     "p50": 1.86,
+     "p99": 2.4,
+     "cpu_ms": 0.6372286719437115,
+     "spread": 0.3739332816136539,
+     "errors": []
+    }
+   },
+   "timeline": {
+    "python": {
+     "rps": 36.43,
+     "p50": 26.8,
+     "p99": 34.1,
+     "cpu_ms": 22.573027397260276,
+     "spread": 0.01592094427669518,
+     "errors": []
+    },
+    "blood": {
+     "rps": 200.02,
+     "p50": 4.8,
+     "p99": 8.03,
+     "cpu_ms": 1.5710500000000003,
+     "spread": 0.157084291570843,
+     "errors": []
+    }
+   },
+   "principals": {
+    "python": {
+     "rps": 58.91,
+     "p50": 14.48,
+     "p99": 30.15,
+     "cpu_ms": 7.825911949685547,
+     "spread": 0.37311152605669673,
+     "errors": []
+    },
+    "blood": {
+     "rps": 280.65,
+     "p50": 3.49,
+     "p99": 6.94,
+     "cpu_ms": 0.431686046511628,
+     "spread": 0.08865134509175149,
+     "errors": []
+    }
+   },
+   "respond": {
+    "python": {
+     "rps": 37.94,
+     "p50": 22.11,
+     "p99": 42.18,
+     "cpu_ms": 9.679973333333342,
+     "spread": 0.17053241960991056,
+     "errors": []
+    },
+    "blood": {
+     "rps": 237.43,
+     "p50": 4.02,
+     "p99": 7.07,
+     "cpu_ms": 0.5379684210526318,
+     "spread": 0.02695531314492695,
+     "errors": []
+    }
+   }
+  }
+ },
+ "quality": {
+  "python": {
+   "files": 110,
+   "lines": 23219,
+   "tokens": 151693,
+   "functions": 1176,
+   "decisions_total": 4845,
+   "decisions_median": 2.0,
+   "decisions_p90": 9,
+   "over_15": 51,
+   "worst": [
+    [
+     96,
+     345,
+     "src/sre_agent/investigator/loop.py:201 investigate"
+    ],
+    [
+     55,
+     242,
+     "src/sre_agent/persistence/seeds.py:357 _seed_session"
+    ],
+    [
+     45,
+     71,
+     "src/sre_agent/governance/dto.py:641 validate_contract_relationships"
+    ],
+    [
+     36,
+     99,
+     "src/sre_agent/persistence/incidents.py:712 complete_run_dispatch"
+    ],
+    [
+     35,
+     76,
+     "src/sre_agent/incident/runtime.py:601 _validate_named_preconditions"
+    ]
+   ],
+   "escapes": {
+    "Any": 555,
+    "type: ignore / noqa": 45,
+    "except Exception": 41,
+    "assert como guarda": 22
+   },
+   "dependencies": 73
+  },
+  "blood": {
+   "files": 95,
+   "lines": 12340,
+   "tokens": 164670,
+   "functions": 1100,
+   "decisions_total": 5134,
+   "decisions_median": 3.0,
+   "decisions_p90": 10,
+   "over_15": 45,
+   "worst": [
+    [
+     45,
+     108,
+     "blood/src/investigation/loop.blood:168 investigate"
+    ],
+    [
+     38,
+     25,
+     "blood/src/evidence/audit.blood:208 is_sound"
+    ],
+    [
+     35,
+     30,
+     "blood/src/investigation/loop.blood:119 admissible"
+    ],
+    [
+     33,
+     62,
+     "blood/src/triage/triage.blood:113 decide"
+    ],
+    [
+     33,
+     31,
+     "blood/src/core/time.blood:31 zoned"
+    ]
+   ],
+   "escapes": {
+    "catch-all `_ =>` en catch": 215,
+    "unsafe / FFI propio": 0,
+    "trap posible (v[i])": 70
+   },
+   "dependencies": 14
+  }
+ }
+}

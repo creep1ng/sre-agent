@@ -1,0 +1,204 @@
+/// The deploy-executor as the gateway reaches it: its catalog, what an approval must still hold
+/// before its operation runs, and the signed call that runs it.
+namespace sre.execution
+
+/// The approval cannot run its operation. Nothing moved, and the answer says why.
+pub struct NotRun { pub status: u16, pub code: str, pub message: str, pub reason: Option<str> }
+
+priv fn not_run(status: u16, code: str, message: str, reason: Option<str>) -> NotRun {
+    NotRun { status, code: code.clone(), message: message.clone(), reason: reason.clone() }
+}
+
+pub struct Operation { pub service: str, pub operation: str, pub parameters: std.json.Value }
+
+/// The configured key, unless it is absent, a placeholder or too short.
+priv fn signing_key() -> Option<str> needs { sre.Runtime } {
+    let key = sre.Runtime.setting("DEPLOY_EXECUTOR_SIGNING_KEY") ?? ""
+    if key.len() < 32 || key.contains("<") || key.contains(">") { .None } else { .Some(key) }
+}
+
+/// `v1=<hex>` over exactly the request the executor receives.
+pub fn sign(key: str, method: str, path: str, idempotency_key: str, body: str, timestamp: str) -> str {
+    let digest = sre.json.sha256_text(body)
+    "v1=${std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(key), std.bytes.of_str("$method\n$path\n$idempotency_key\n$digest\n$timestamp")))}"
+}
+
+/// A JSON answer and its status, or `None` when there is nothing to read.
+pub fn fetch(request: http.ClientRequest) -> Option<(u16, std.json.Value)> needs { http.Client } {
+    let answer = http.Client.execute(request) catch { _ => return .None }
+    match sre.json.parse(answer.body) {
+        .Some(body) => .Some((answer.status, body))
+        .None => .None
+    }
+}
+
+/// A service's view in the executor's catalog: what it offers, `None` when it is not enrolled.
+pub struct Offer { pub running_image: str, pub tags: Vec<str>, pub flags: std.json.Value, pub operations: Vec<std.json.Value> }
+
+/// The catalog could not be read, so nothing may run on it.
+@derive(Copy, Eq, Show)
+pub struct Unreachable {}
+
+pub fn offer(service: str) -> Option<Offer> needs { sre.Runtime, http.Client } fails { Unreachable } {
+    let .Some(url) = sre.Runtime.setting("DEPLOY_EXECUTOR_URL") else { return .None }
+    let segment = ""
+    std.enc.push_percent(mut segment, service, .Component)
+    let request = http.ClientRequest.get("$url/v1/services/$segment").with_timeout(http.ClientTimeout { total_ms: 5_000 })
+    let .Some((status, body)) = fetch(request) else { fail Unreachable {} }
+    if status == 404 && sre.doc.str_at(sre.doc.object_at(body, "error"), "code") == .Some("service_not_enrolled") { return .None }
+    if status >= 300 || !(sre.doc.get(body, "available_tags") is .Some(.List(_))) || !(sre.doc.get(body, "operations") is .Some(.List(_))) { fail Unreachable {} }
+    let tags: Vec<str> = []
+    for t in sre.doc.items_at(body, "available_tags") { if t is .Str(s) { tags.push(s.clone()) } }
+    .Some(Offer { running_image: sre.doc.str_at(sre.doc.object_at(body, "container"), "image") ?? "", tags, flags: sre.doc.object_at(body, "flags"), operations: sre.doc.items_at(body, "operations") })
+}
+
+/// Why the catalog does not admit this operation for the incident's service, or `None` when it
+/// does. The same words answer the model and an approval.
+pub fn Offer.problem(o: Offer, wanted: Operation, service: str) -> Option<str> {
+    if wanted.service != service { return .Some("operation.service must be $service, the incident's service") }
+    let offered = o.operations.map({ e => sre.doc.str_at(e, "operation") ?? "" })
+    offered.sort()
+    let .Some(entry) = o.operations.find({ e => sre.doc.str_at(e, "operation") == .Some(wanted.operation.clone()) }) else {
+        return .Some("$service offers only ${std.text.join(offered, ", ")}")
+    }
+    let names = sre.investigation.strings(entry, "parameters")
+    let given = sre.doc.keys(wanted.parameters)
+    if given.len() != names.len() || given.any({ g => !names.contains(g) }) {
+        return .Some("${wanted.operation} takes exactly: ${if names.is_empty() { "nothing" } else { std.text.join(names, ", ") }}")
+    }
+    if sre.doc.str_at(wanted.parameters, "to_tag") is .Some(tag) {
+        if !o.tags.contains(tag) { return .Some("to_tag must be one of the available tags: ${std.text.join(o.tags, ", ")}") }
+        if o.running_image.ends_with(":$tag") { return .Some("$service already runs $tag: roll back to another available tag") }
+    }
+    if sre.doc.str_at(wanted.parameters, "flag") is .Some(flag) {
+        let known = sre.doc.keys(o.flags)
+        known.sort()
+        if !known.contains(flag) { return .Some("flag must be one of: ${std.text.join(known, ", ")}") }
+        let entry = sre.doc.object_at(o.flags, flag)
+        let allowed = sre.investigation.strings(entry, "allowed")
+        let variant = sre.doc.str_at(wanted.parameters, "variant") ?? ""
+        if !allowed.contains(variant) { return .Some("$flag may only be set to: ${std.text.join(allowed, ", ")}") }
+        if sre.doc.str_at(entry, "variant") == .Some(variant.clone()) { return .Some("$flag is already $variant on the demo, so it is not the cause and setting it changes nothing") }
+    }
+    .None
+}
+
+/// Runs the operation an approval carries and gives the executor's receipt; `None` when the
+/// approval has nothing to run, or the runtime will replay it or refuse it as stale.
+pub fn run(incident_id: str, run_id: str, expected: Option<i64>, request_id: str) -> Option<std.json.Value>
+    needs { sql.Db, sre.Runtime, sre.incident.Flow, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { NotRun, sre.incident.Rejected, sql.Error } {
+    let (incident, _) = sre.incident.current(incident_id, run_id)?
+    let state = incident.state.value
+    let strategy = sre.doc.object_at(state, "mitigation_strategy")
+    if !sre.doc.has(strategy, "operation") || sre.doc.str_at(state, "state") != .Some("mitigating") || expected != .Some(incident.version) { return .None }
+    let raw = sre.doc.object_at(strategy, "operation")
+    let wanted = Operation { service: sre.doc.str_at(raw, "service") ?? "", operation: sre.doc.str_at(raw, "operation") ?? "", parameters: sre.doc.object_at(raw, "parameters") }
+    let agent = configured_agent()?
+    let key = signing_key()
+    let url = sre.Runtime.setting("DEPLOY_EXECUTOR_URL")
+    // Nothing runs where nothing would audit it.
+    if url is .None || key is .None || agent is .None || sre.Runtime.setting("AUDIT_HMAC_KEY") is .None {
+        fail not_run(503, "executor_unavailable", "The deploy-executor, its agent or the audit is not configured.", .None)
+    }
+    let caller = agent ?? fail sql.Error.Internal
+    let started = std.sys.Clock.now().to_i64()
+    let decision: Option<sre.gate.Decision> = .None
+    let mitigation = sre.doc.str_at(strategy, "mitigation_id") ?? ""
+    let receipt = try {
+        let found = offer(wanted.service) catch { _ => fail not_run(503, "executor_unavailable", "The deploy-executor's catalog could not be read.", .Some("upstream_unavailable")) }
+        let problem: Option<str> = match found { .Some(o) => o.problem(wanted, wanted.service), .None => .Some("the service is no longer enrolled") }
+        if problem is .Some(why) { fail not_run(409, "precondition_failed", "The deploy-executor no longer offers it: $why.", .Some("status_conflict")) }
+        let evaluated = sre.gate.evaluate(caller.principal, sre.gate.scope("mitigation.execute", "service_operation", "${wanted.service}:${wanted.operation}"))?
+        decision = .Some(evaluated.clone())
+        if !evaluated.allowed() { fail not_run(403, "operation_not_authorized", "The agent holds no mitigation.execute grant for this operation.", .None) }
+        send(url ?? "", key ?? "", wanted, "mitexec-$run_id-$mitigation")?
+    } catch {
+        NotRun { status, code, message, reason } => {
+            let why = NotRun { status, code, message, reason }
+            // A refusal stands as answered even when its audit cannot be written.
+            audit(started, request_id, incident_id, run_id, caller, wanted, decision, .Some(why.clone())) catch { _ => std.sys.Stdio.eprintln("mitigation_execute_audit_failed") }
+            fail why
+        }
+        e => fail e
+    }
+    // An operation that ran is not answered without its audit: the retry sends the same key, so
+    // the executor replays its result and the audit is written then.
+    audit(started, request_id, incident_id, run_id, caller, wanted, decision, .None)?
+    .Some(receipt)
+}
+
+/// The active agent the investigator acts as.
+pub fn configured_agent() -> Option<sre.gate.Caller> needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sql.Error } {
+    let .Some(key) = sre.Runtime.setting("INVESTIGATOR_GATEWAY_API_KEY") else { return .None }
+    if !sre.vocabulary.is_api_key(key) { return .None }
+    let .Some(caller) = sre.gate.authenticate(key)? else { return .None }
+    if caller.principal.kind == "agent" && caller.principal.status == "active" { .Some(caller) } else { .None }
+}
+
+priv fn audit(started: i64, request_id: str, incident_id: str, run_id: str, caller: sre.gate.Caller, wanted: Operation, decision: Option<sre.gate.Decision>, refused: Option<NotRun>)
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let status: u16 = if refused is .Some(r) { r.status } else { 200 }
+    let e = sre.gate.Event {
+        event_id: sre.gate.new_id()?, occurred_at: sre.time.now(), operation: "mitigation.execute", action: "invoke",
+        stage: if refused is .None { "response" } else if status == 403 { "authorization" } else { "upstream" },
+        outcome: if status < 400 { "success" } else { "error" },
+        reason: if refused is .Some(r) { r.reason.clone() } else { .None },
+        status, retryable: status == 503, latency_ms: std.num.max(0, (std.sys.Clock.now().to_i64() - started) / 1_000_000),
+        correlation: sre.gate.correlation(request_id, [("incident", incident_id.clone()), ("run", run_id.clone())]),
+        identity: sre.gate.identity_json(caller),
+        resource: sre.gate.resource_json("service_operation", "service_operation/${wanted.service}:${wanted.operation}"),
+    }
+    if decision is .Some(d) {
+        e.policy_decision = sre.gate.decision_json(d)
+        if d is .Deny(cause) {
+            e.outcome = "denied"
+            e.reason = .Some("no_matching_grant")
+            e.denial = .Some(cause.name())
+        }
+    }
+    sre.gate.append(e)?
+}
+
+priv fn send(url: str, key: str, wanted: Operation, idempotency_key: str) -> std.json.Value
+    needs { http.Client, std.sys.Clock } fails { NotRun } {
+    let nothing = not_run(503, "executor_unavailable", "The deploy-executor gave no usable answer.", .Some("upstream_unavailable"))
+    let path = "/v1/operations/${wanted.operation}"
+    let payload = std.json.object()
+    payload.push("service", sre.doc.text(wanted.service))
+    for name in sre.doc.keys(wanted.parameters) { payload.push(name, sre.doc.get(wanted.parameters, name) ?? .Null) }
+    let body = std.json.encode(payload.finish())
+    let timestamp = "${sre.time.now().micros / 1_000_000}"
+    let request = try {
+        http.ClientRequest.post("$url$path").with_json_body(body)
+            .with_header("idempotency-key", idempotency_key)?
+            .with_header("x-executor-timestamp", timestamp)?
+            .with_header("x-executor-signature", sign(key, "POST", path, idempotency_key, body, timestamp))?
+            .with_timeout(http.ClientTimeout { total_ms: 60_000, headers_ms: 60_000 })
+    } catch { _ => fail nothing }
+    // Nothing to read: retrying sends the same key, which replays and never runs twice.
+    let .Some((status, answer)) = fetch(request) else { fail nothing }
+    if status == 200 {
+        let before = sre.doc.object_at(answer, "before")
+        let after = sre.doc.object_at(answer, "after")
+        if sre.doc.str_at(answer, "execution_id") is .None || !sre.doc.has(answer, "outcome") { fail nothing }
+        let receipt = std.json.object()
+        for name in ["execution_id", "outcome", "replayed"] { keep(mut receipt, name, sre.doc.get(answer, name)) }
+        keep(mut receipt, "before_image", sre.doc.get(before, "image"))
+        keep(mut receipt, "after_image", sre.doc.get(after, "image"))
+        for name in ["executed_at", "duration_ms"] { keep(mut receipt, name, sre.doc.get(answer, name)) }
+        return receipt.finish()
+    }
+    let .Some(code) = sre.doc.str_at(sre.doc.object_at(answer, "error"), "code") else { fail nothing }
+    let shown = if sre.vocabulary.is_action(code) && !code.contains(".") && !code.contains(":") && !code.contains("-") { code } else { "an error" }
+    let retryable = status == 503 || status == 504
+    fail not_run(
+        if retryable { 503 } else { 409 }, "execution_failed",
+        "The deploy-executor answered $status $shown: the incident stays mitigating.",
+        .Some(if retryable { "upstream_unavailable" } else { "upstream_failed" }),
+    )
+}
+
+priv fn keep(mut o: std.json.ObjectBuilder, name: str, value: Option<std.json.Value>) {
+    if value is .Some(v) && !(v is .Null) { o.push(name, v) }
+}

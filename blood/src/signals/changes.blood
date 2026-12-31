@@ -1,0 +1,81 @@
+/// Change events: deploys, rollbacks and CI results sent by an integration. The source's own
+/// run id makes the record idempotent.
+namespace sre.signals
+
+@derive(sql.Row)
+priv struct Change {
+    change_id: str, source: str, external_id: str, service: str, kind: str, status: str, version: Option<str>, commit_sha: Option<str>
+    ref: Option<str>, author: Option<str>, url: Option<str>, occurred_at: sre.time.Ts, recorded_at: sre.time.Ts, recorded_by: str
+}
+
+priv fn change_view(c: Change) -> std.json.Value {
+    sre.doc.object([
+        ("change_id", sre.doc.text(c.change_id)), ("source", sre.doc.text(c.source)), ("external_id", sre.doc.text(c.external_id)), ("service", sre.doc.text(c.service)),
+        ("kind", sre.doc.text(c.kind)), ("status", sre.doc.text(c.status)), ("version", sre.doc.opt(c.version)), ("commit_sha", sre.doc.opt(c.commit_sha)),
+        ("ref", sre.doc.opt(c.ref)), ("author", sre.doc.opt(c.author)), ("url", sre.doc.opt(c.url)), ("occurred_at", sre.doc.text(seconds(c.occurred_at))),
+        ("recorded_at", sre.doc.text(seconds(c.recorded_at))), ("recorded_by", sre.doc.text(c.recorded_by)),
+    ])
+}
+
+priv const SERVICE_PATTERN: str = "^[a-z][a-z0-9_-]{1,63}$$"
+
+/// `[a-z]` then `min` to `max` characters of `[a-z0-9]` and `extra`.
+priv fn slug(s: str, min: u64, max: u64, underscore: bool) -> bool {
+    s.len() > min && s.len() <= max + 1 && s.byte(0) >= 'a' && s.byte(0) <= 'z'
+        && sre.vocabulary.all(s, { c => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || (underscore && c == '_') })
+}
+
+priv fn is_sha(s: str) -> bool { s.len() >= 7 && s.len() <= 64 && std.enc.is_lower_hex(s) }
+
+priv fn record_change(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sql.Error } {
+    let f = Fields.of_body(sre.json.parse(req.body_bytes()), "ChangeEventIn")?
+    let source = f.matching("source", "^[a-z][a-z0-9-]{1,31}$$", true, { s => slug(s, 1, 31, false) })
+    let external_id = f.sized("external_id", 200, true)
+    let service = f.matching("service", SERVICE_PATTERN, true, { s => slug(s, 1, 63, true) })
+    let kind = f.choice("kind", ["deploy", "rollback", "ci"], "'deploy', 'rollback' or 'ci'", true)
+    let status: Option<str> = if sre.doc.has(f.values, "status") { f.choice("status", ["succeeded", "failed"], "'succeeded' or 'failed'", true) } else { f.known.push("status"); .Some("succeeded") }
+    let version = f.sized("version", 200, false)
+    let commit_sha = f.matching("commit_sha", "^[0-9a-f]{7,64}$$", false, { s => is_sha(s) })
+    let ref = f.sized("ref", 200, false)
+    let author = f.sized("author", 100, false)
+    let url = f.matching("url", "^https?://", false, { s => s.starts_with("http://") || s.starts_with("https://") })
+    if url is .Some(u) && !sre.json.sized(u, 1, 500) { f.problem("url", "String should have at most 500 characters") }
+    let given = f.instant("occurred_at")
+    f.finish()?
+    let now = sre.time.now()
+    // A clock a little ahead is tolerated.
+    if given is .Some(at) && at > now.plus_seconds(300) { fail invalid("occurred_at: more than 5 minutes in the future") }
+    let who = admit(mut c, req, "change.write")?.caller.principal.principal_id.clone()
+    let occurred_at = given ?? now
+    let id = sre.incident.mint("chg")?
+    let inserted = sql"INSERT INTO incident.change_events (change_id, source, external_id, service, kind, status, version, commit_sha, ref, author, url, occurred_at, recorded_at, recorded_by) VALUES ($id, $source, $external_id, $service, $kind, $status, $version, $commit_sha, $ref, $author, $url, $occurred_at, $now, $who) ON CONFLICT ON CONSTRAINT uq_change_event_external DO NOTHING RETURNING change_id, source, external_id, service, kind, status, version, commit_sha, ref, author, url, occurred_at, recorded_at, recorded_by".returning_opt<Change>()?
+    let created = inserted is .Some(_)
+    let row = match move inserted {
+        .Some(r) => r
+        .None => sql"SELECT change_id, source, external_id, service, kind, status, version, commit_sha, ref, author, url, occurred_at, recorded_at, recorded_by FROM incident.change_events WHERE source = $source AND external_id = $external_id AND service = $service".query_one<Change>()?
+    }
+    // Without its own time, a resend keeps the stored one; every other field must match.
+    if !created && (row.kind != (kind ?? "") || row.status != (status ?? "") || row.version != version || row.commit_sha != commit_sha || row.ref != ref
+        || row.author != author || row.url != url || (given is .Some(at) && at != row.occurred_at)) {
+        fail sre.gate.refusal(409, "change_conflict", "This (source, external_id, service) was recorded with another payload.").stop()
+    }
+    http.Response.json(if created { 201 } else { 200 }, sre.doc.object([
+        ("change", change_view(row)), ("created", sre.doc.flag(created)), ("request_id", sre.doc.text(c.request_id)),
+    ]))
+}
+
+priv fn list_changes(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let f = Fields.of_query(req)
+    let service = f.matching("service", SERVICE_PATTERN, false, { s => slug(s, 1, 63, true) })
+    let since = f.instant("since")
+    let until = f.instant("until")
+    let limit = f.count("limit", 20, 100)
+    f.finish()?
+    let _ = admit(mut c, req, "change.read")?
+    let rows = sql"SELECT change_id, source, external_id, service, kind, status, version, commit_sha, ref, author, url, occurred_at, recorded_at, recorded_by FROM incident.change_events WHERE ($service::text IS NULL OR service = $service::text) AND ($since::timestamptz IS NULL OR occurred_at >= $since::timestamptz) AND ($until::timestamptz IS NULL OR occurred_at <= $until::timestamptz) ORDER BY occurred_at DESC, change_id LIMIT $limit".query_as<Change>()?
+    http.Response.json(200, sre.doc.object([
+        ("changes", sre.doc.list(rows.map({ r => change_view(r) }))), ("request_id", sre.doc.text(c.request_id)),
+    ])).with_header("Cache-Control", "no-store")
+}

@@ -1,0 +1,72 @@
+/// What can stop an operation, and the one place it becomes an answer.
+namespace sre.executor
+
+pub enum Fault {
+    /// A refusal or failure with its own published code.
+    Execution { status: u16, code: str, message: str, retryable: bool }
+    /// The daemon did not answer within the call timeout.
+    Timeout
+    /// The proxy or the daemon could not be reached, or the daemon failed.
+    Unavailable
+    /// The daemon, or the proxy with 403, answered outside the expected contract.
+    Invalid { detail: str }
+    /// The container or image does not exist.
+    NotFound
+    /// The journal did not take a record and was left as it was.
+    Unwritable { reason: str }
+    /// An answer this service cannot read; the caller gets a plain 500.
+    Crash
+}
+
+priv fn stop(status: u16, code: str, message: str, retryable: bool = false) -> Fault {
+    Fault.Execution { status, code: code.clone(), message: message.clone(), retryable }
+}
+
+/// An error as the contract words it, before it is sent or journaled.
+pub struct Failure { pub status: u16, pub code: str, pub message: str, pub retryable: bool }
+
+/// The published form of a fault; `None` for one that has none and answers a plain 500.
+priv fn failure(f: Fault) -> Option<Failure> {
+    match f {
+        .Execution { status, code, message, retryable } =>
+            .Some(Failure { status, code: code.clone(), message: message.clone(), retryable })
+        .Timeout => .Some(Failure { status: 504, code: "docker_timeout", message: "the Docker Engine did not answer in time", retryable: true })
+        .Unavailable => .Some(Failure { status: 503, code: "docker_unavailable", message: "the socket proxy or the daemon is unavailable", retryable: true })
+        .Invalid { detail } => .Some(Failure { status: 502, code: "docker_invalid", message: "unexpected Docker Engine answer: $detail", retryable: false })
+        .Unwritable { reason } => .Some(Failure { status: 503, code: "journal_unwritable", message: "the journal could not be written: $reason", retryable: false })
+        .NotFound | .Crash => .None
+    }
+}
+
+/// `{error, request_id, retryable}` with a new request id.
+priv fn error_body(f: Failure) -> std.json.Value needs { std.sys.Random } fails { Fault } {
+    let error = std.json.object()
+    error.push("code", text(f.code))
+    error.push("message", text(f.message))
+    let id = std.Uuid.v4() catch { _ => fail Fault.Crash }
+    let o = std.json.object()
+    o.push("error", error.finish())
+    o.push("request_id", .Str(id.text()))
+    o.push("retryable", .Bool(f.retryable))
+    o.finish()
+}
+
+priv fn error_answer(f: Failure, body: std.json.Value) -> http.Response {
+    let out = http.Response.json(f.status, body)
+    if f.retryable { out.with_header("Retry-After", "15") } else { out }
+}
+
+/// The answer to a refusal decided before anything ran.
+priv fn refuse(status: u16, code: str, message: str) -> http.Response needs { std.sys.Random } fails { Fault } {
+    let f = Failure { status, code: code.clone(), message: message.clone(), retryable: false }
+    error_answer(f, error_body(f)?)
+}
+
+priv fn crashed() -> http.Response { http.Response.text(500, "Internal Server Error") }
+
+/// The answer to a fault no operation recorded.
+priv fn fault_answer(f: Fault) -> http.Response needs { std.sys.Random } {
+    let .Some(known) = failure(f) else { return crashed() }
+    let body = error_body(known) catch { _ => return crashed() }
+    error_answer(known, body)
+}

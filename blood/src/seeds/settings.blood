@@ -1,0 +1,66 @@
+/// What the seed reads from the environment, and every way it can be unusable.
+namespace sre.seeds
+
+/// The seed stops here. The reason never carries a configured or stored value.
+pub struct Stopped { pub why: str }
+
+pub struct Route { pub alias: str, pub model: str, pub provider: str }
+
+priv const KEYS: [str; 4] = ["ADMIN_HUMAN_API_KEY", "DEMO_HUMAN_API_KEY", "INCIDENT_HARNESS_API_KEY", "RESTRICTED_HARNESS_API_KEY"]
+
+/// The value of the first of `names` that is unset stops the seed; else all of them, in order.
+priv fn required(names: [str], what: str) -> Vec<str> needs { std.sys.Env } fails { Stopped } {
+    let out: Vec<str> = []
+    for name in names {
+        let value = std.sys.Env.var(name) ?? ""
+        if value.is_empty() { fail Stopped { why: "required $what setting is missing: $name" } }
+        out.push(value)
+    }
+    out
+}
+
+/// The two agents' model aliases and where they route.
+priv fn read_routes() -> Vec<Route> needs { std.sys.Env } fails { Stopped } {
+    let v = required(["TRIAGE_AGENT_MODEL", "TRIAGE_AGENT_PROVIDER", "REMEDIATION_AGENT_MODEL", "REMEDIATION_AGENT_PROVIDER"], "routing")?
+    let routes = [
+        Route { alias: "triage-agent", model: v[0].clone(), provider: v[1].clone() },
+        Route { alias: "remediation-agent", model: v[2].clone(), provider: v[3].clone() },
+    ]
+    let out: Vec<Route> = []
+    for r in routes {
+        for value in [r.model.clone(), r.provider.clone()] {
+            if value.contains("<") || value.contains(">") { fail Stopped { why: "routing assignment must not contain placeholders" } }
+        }
+        if !is_model(r.model) || !sre.json.sized(r.provider, 1, 100) { fail Stopped { why: "routing assignment has an invalid HT-01 shape" } }
+        out.push(r.clone())
+    }
+    out
+}
+
+/// `^[A-Za-z0-9._-]+/[A-Za-z0-9._:-]+$`
+priv fn is_model(s: str) -> bool {
+    let slash = s.find("/") catch { _ => return false }
+    slash > 0 && slash + 1 < s.len() && !s[0..slash].contains(":")
+        && sre.vocabulary.all(s[0..slash], { c => in_model(c) }) && sre.vocabulary.all(s[slash + 1..], { c => in_model(c) })
+}
+
+priv fn in_model(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == ':'
+}
+
+/// The four development keys, in the order of the principals they belong to.
+priv fn read_keys() -> Vec<str> needs { std.sys.Env } fails { Stopped } {
+    let keys = required(KEYS, "seed")?
+    for key in keys {
+        if !sre.vocabulary.is_api_key(key) { fail Stopped { why: "development API keys must use the required non-placeholder shape" } }
+    }
+    for i in 0..keys.len() {
+        for j in 0..i { if keys[i][0..8] == keys[j][0..8] { fail Stopped { why: "development API key prefixes must be unique" } } }
+    }
+    keys
+}
+
+test "a model names its lab, and only the model part may hold a colon" {
+    assert is_model("openai/gpt-4o-mini") && is_model("a/b:free")
+    assert !is_model("gpt") && !is_model("a/") && !is_model("/b") && !is_model("a:b/c") && !is_model("a/b/c") && !is_model("a/b c")
+}

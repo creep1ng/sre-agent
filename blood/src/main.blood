@@ -1,0 +1,197 @@
+/// The composition root: settings from the environment, one connection pool, one reactor and a
+/// pool of workers that run every route which touches the database.
+namespace sre
+
+priv const SCHEMA_VERSION: str = "20261225_02"
+/// The largest request read: a knowledge version of a thousand chunks of 4000 characters, each
+/// escaped to twelve bytes. A route cannot widen it.
+priv const MAX_BODY: u64 = 50_331_648
+
+pub const LIVE: u32 = 1
+pub const READY: u32 = 2
+pub const WHOAMI: u32 = 3
+pub const CONTRACT: u32 = 4
+
+/// The routes that exist only when what they need is configured.
+struct Served { audited: bool, responses: bool, mcp: bool, intake: bool }
+
+priv fn served(settings: Map<str, str>) -> Served {
+    Served {
+        audited: sre.evidence.configured(settings)
+        responses: sre.responses.configured(settings)
+        mcp: sre.mcp.configured(settings)
+        intake: sre.evidence.configured(settings) && settings.contains("ALERT_INTAKE_GRAFANA_SECRET")
+    }
+}
+
+/// The paths that `s` leaves out of the published document.
+priv fn unmounted(s: Served) -> Vec<str> {
+    let out: Vec<str> = []
+    if !s.audited { for path in ["/v1/bok/", "/v1/usage/", "/v1/consumption-limits", "/v1/principals", "/v1/credentials/", "/v1/grants", "/v1/model-aliases", "/v1/catalog/", "/v1/skills/", "/v1/audit-events"] { out.push(path.clone()) } }
+    if !s.responses { out.push("/v1/responses") }
+    if !s.mcp { out.push("/v1/mcp/") }
+    if !s.intake { out.push("/v1/alert-intake/") }
+    out
+}
+
+/// `contract` is the published API document, empty when this process was started without it.
+priv layer Exchange.Api(move on: Served, move contract: str): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let work = http.BodyPlan.Worker {}
+        b.add_with_plan(.Get, "/health/live", LIVE, .Discard)?
+        b.add_with_plan(.Get, "/health/ready", READY, work)?
+        if !contract.is_empty() { b.add_with_plan(.Get, "/openapi.json", CONTRACT, .Discard)? }
+        b.add_with_plan(.Get, "/v1/whoami", WHOAMI, work)?
+        if on.audited {
+            sre.control.routes(mut b)?
+            sre.knowledge.routes(mut b)?
+            sre.evidence.routes(mut b)?
+        }
+        if on.responses { sre.responses.routes(mut b)? }
+        if on.mcp { sre.mcp.routes(mut b)? }
+        sre.incident.routes(mut b)?
+        sre.triage.routes(mut b)?
+        sre.signals.routes(mut b, on.intake)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == CONTRACT { return .Reply(raw(200, contract)) }
+        .Reply(match meta.match_status {
+            200 => raw(200, r#"{"status":"ok"}"#)
+            405 => raw(405, r#"{"detail":"Method Not Allowed"}"#).with_header("Allow", req.allow.replace(", HEAD", ""))
+            _ => raw(404, r#"{"detail":"Not Found"}"#)
+        })
+    }
+}
+
+priv fn raw(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+priv layer WorkerHandler.Api(pool: sql.pg.Pool): http.WorkerHandler
+    needs { Runtime, Background, sre.incident.Flow, sre.mcp.Session, http.Client, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        provide { sql.pg.Pooled(pool) } {
+            .Reply(match meta.route_id {
+                READY => ready()
+                WHOAMI => whoami(req)
+                _ => module(meta.route_id, req)
+            })
+        }
+    }
+}
+
+/// Each module owns a hundred route ids: the hundreds name the module.
+priv fn module(route: u32, req: http.Request) -> http.Response
+    needs { sql.Db, Runtime, Background, sre.incident.Flow, sre.mcp.Session, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    match route / 100 {
+        2 => sre.knowledge.answer(route, req)
+        3 => sre.evidence.answer(route, req)
+        4 => sre.responses.answer(route, req)
+        5 => sre.mcp.answer(route, req)
+        6 => sre.incident.answer(route, req)
+        7 => if route < 750 { sre.triage.answer(route, req) } else { sre.signals.answer(route, req) }
+        _ => sre.control.answer(route, req)
+    }
+}
+
+priv fn ready() -> http.Response needs { sql.Db } {
+    let version = sql"SELECT version_num FROM alembic_version".scalar<str>() catch { _ => "" }
+    if version == SCHEMA_VERSION { raw(200, r#"{"status":"ok","dependency":"postgresql"}"#) }
+    else { raw(503, r#"{"status":"unavailable","dependency":"postgresql"}"#) }
+}
+
+priv fn whoami(req: http.Request) -> http.Response needs { sql.Db, Runtime, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    try {
+        let found: Option<sre.gate.Caller> = match sre.gate.bearer_key(req) { .Some(key) => sre.gate.authenticate(key)?, .None => .None }
+        if found is .Some(caller) && caller.principal.status == "active" {
+            return raw(200, "{\"principal_id\":\"${caller.principal.principal_id}\"}").with_header("Cache-Control", "no-store")
+        }
+        sre.gate.unauthenticated().response(sre.gate.request_id(req)?)
+    } catch { e => sre.gate.internal_error(e) }
+}
+
+/// Runs queued jobs until the queue closes.
+priv fn work_off(jobs: std.sync.Channel<Job>, pool: sql.pg.Pool)
+    needs { Runtime, Background, sre.incident.Flow, http.Client, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls } {
+    while (try jobs.recv()).ok() is .Some(job) {
+        provide { sql.pg.Pooled(pool) } {
+            match job {
+                .Dispatch { incident_id, run_id } => sre.investigation.dispatch(incident_id, run_id)
+                .Verify { incident_id, run_id } => sre.investigation.verify(incident_id, run_id)
+                .Draft { incident_id } => sre.investigation.draft_postmortem(incident_id)
+                .Reinvestigate { incident_id } => sre.investigation.reinvestigate(incident_id)
+            }
+        }
+    }
+}
+
+/// Jobs run side by side: a verification sleeps its delay on one of them.
+priv const JOB_WORKERS: u64 = 8
+
+priv fn number(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    std.num.parse_u64(std.sys.Env.var(name) ?? "") catch { _ => fallback }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let url = std.sys.Env.var("DATABASE_URL") ?? ""
+        let audit_key = std.sys.Env.var("AUDIT_HMAC_KEY") ?? ""
+        let settings = read_settings()
+        for problem in [sre.responses.misconfigured(settings), sre.mcp.misconfigured(settings)] {
+            if problem is .Some(text) {
+                std.sys.Stdio.eprintln(text)
+                return 1
+            }
+        }
+        // Plain HTTP and private addresses reach the executor, the MCP server and this gateway.
+        let outbound = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 16 }
+        let port = number("PORT", 8000).to_u16()
+        let threads = number("WORKERS", 16)
+        try {
+            // A workflow this build cannot execute stops the start before a port opens.
+            let agent_dir = std.sys.Env.var("AGENT_DIR") ?? "agent"
+            let workflow = sre.incident.load_workflow("$agent_dir/workflows/incident-response.yaml")?
+            let pooled = sql.pg.PoolConfig { max_size: threads, acquire_timeout_ms: 30_000, ..sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?) }
+            let pool = sql.pg.Pool.open(pooled)?
+            defer pool.close()
+            let secret = std.sys.Random.bytes(32)?
+            let workers = http.WorkerPool.new(http.WorkerConfig { workers: threads, offload: http.OffloadOptions { max_in_flight: 4096 } })?
+            defer workers.release()
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port, config: http.Config { max_body: MAX_BODY } })?
+            defer handle.release()
+            let on = served(settings)
+            // Without its file the API serves everything but its own description.
+            let published = std.sys.Fs.read_text(std.sys.Env.var("OPENAPI_FILE") ?? "contract/openapi.json") catch { _ => "" }
+            let contract = sre.contract.document(published, settings.lookup("SRE_AGENT_APPLICATION_VERSION") ?? "", settings.lookup("SRE_AGENT_BUILD_REVISION") ?? "", unmounted(on)) ?? ""
+            let jobs: std.sync.Channel<Job> = std.sync.Channel.new(1024)
+            defer std.sync.Channel.release(move jobs)
+            let sink = jobs.sink()
+            defer std.sync.Sink.release(move sink)
+            let chat = settings.lookup("CHAT_TAPS_WORKER") == .Some("on")
+            let stopping = std.sync.Latch.new(1)
+            std.sys.Stdio.eprintln("listening on $port with $threads workers")
+            provide { http.SseHub.None, Runtime.Live(move settings, move audit_key, move secret), Background.Queue(sink), sre.incident.Flow.Live(move workflow), sre.mcp.Session.Live, http.DnsLookup, http.Client.Reactor(outbound), WorkerHandler.Api(pool) } {
+                scope {
+                    let run = fork { workers.run() }
+                    let sweep = fork { provide { sql.pg.Pooled(pool) } { sre.investigation.end_interrupted() } }
+                    let taps = fork { if chat { provide { sql.pg.Pooled(pool) } { sre.chat.take_taps(stopping) } } }
+                    let after = fork { std.tasks.for_n_bounded(JOB_WORKERS, JOB_WORKERS, { _ => work_off(jobs, pool) }) }
+                    provide { http.WorkerLane.FromPool(workers), Exchange.Api(move on, move contract), http.Ticker.None, http.PipeLane.None } {
+                        srv.run_on_signals(signals) catch { _ => std.sys.Stdio.eprintln("the server stopped with an error") }
+                    }
+                    workers.close()
+                    stopping.count_down()
+                    // A decision being carried out ends before the queue its verification needs closes.
+                    taps.join_ok()
+                    std.sync.Channel.close(jobs)
+                    after.join_ok()
+                    sweep.join_ok()
+                    run.join_ok()
+                }
+            }
+            0
+        } catch { _ => { std.sys.Stdio.eprintln("the backend could not start; check DATABASE_URL and PORT"); 1 } }
+    }
+}

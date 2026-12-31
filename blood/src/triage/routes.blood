@@ -1,0 +1,129 @@
+/// Triage routes (ids 700 to 709).
+namespace sre.triage
+
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let work = http.BodyPlan.Worker {}
+    b.add_with_plan(.Get, "/v1/alerts/{alert_id}/triage", 700, work)?
+    b.add_with_plan(.Get, "/v1/alerts/{alert_id}/triage/context", 701, work)?
+    b.add_with_plan(.Get, "/v1/alerts/{alert_id}/triage/eligible-incidents", 702, work)?
+    b.add_with_plan(.Post, "/v1/alerts/{alert_id}/triage/commands", 703, work)?
+}
+
+/// A refusal by status, worded as the triage contract words it.
+priv fn worded(status: u16, code: str) -> sre.gate.Refusal {
+    sre.gate.by_status(status, code, match status {
+        400 => "Malformed command envelope."
+        401 => "Missing or invalid bearer credential."
+        403 => "Missing the required action grant or human operator identity."
+        404 => "Unknown alert or target incident."
+        409 => "Stale expected_version or duplicate declare."
+        422 => "Closed payload or reason rule violated."
+        _ => "Storage unavailable."
+    })
+}
+
+pub fn answer(route: u32, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, sre.Background, sre.incident.Flow, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let request_id = sre.gate.new_id() catch { _ => return worded(503, "storage_unavailable").response("") }
+    let call = sre.gate.Call.open(request_id)
+    let outcome: Result<http.Response, sre.gate.Refusal> = try {
+        .Ok(if route == 703 { post_command(mut call, req)? } else { read(mut call, req, route)? })
+    } catch {
+        sre.gate.Refused { why } => .Err(why)
+        Denied { status, code } => .Err(worded(status, code))
+        e => {
+            std.sys.Stdio.eprintln("triage storage failed: $e")
+            .Err(worded(503, "storage_unavailable"))
+        }
+    }
+    let (response, _) = call.end(move outcome)
+    response
+}
+
+priv fn admit(mut c: sre.gate.Call, req: http.Request, action: str) -> sre.gate.Admitted
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    c.admit(req, sre.gate.scope(action, "incident_workflow", "incident-response"), sre.gate.Refusals {
+        denied: worded(403, "not_authorized"), unauthenticated: worded(401, "authentication_failed"), audit_unavailable: sre.gate.audit_unavailable(),
+    })?
+}
+
+priv fn state_view(s: State) -> std.json.Value {
+    sre.doc.object([
+        ("alert_id", sre.doc.text(s.alert_id)), ("status", sre.doc.text(s.status)), ("incident_id", sre.doc.opt(s.incident_id)), ("expected_version", sre.doc.int(s.expected_version)),
+        ("reason", sre.doc.opt(s.reason)), ("actor", sre.doc.text(s.actor)), ("decided_at", sre.doc.text(s.decided_at.isoformat())),
+        ("decision_origin", sre.doc.text(s.decision_origin)), ("responsible_system", sre.doc.opt(s.responsible_system)),
+    ])
+}
+
+@derive(sql.Row)
+priv struct Destination { incident_id: str, state: str, service: Option<str>, summary: Option<str> }
+
+priv fn read(mut c: sre.gate.Call, req: http.Request, route: u32) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error, Denied } {
+    let alert_id = req.param(0) ?? ""
+    if !sre.vocabulary.is_identifier(alert_id) { fail denied(400, "invalid_command") }
+    let who = admit(mut c, req, "alert.read")?.caller.principal.clone()
+    if route == 702 {
+        if !holds(who, "run.read")? { fail denied(403, "not_authorized") }
+        let rows = sql"SELECT incident_id, state->>'state' AS state, state->'alert'->>'service' AS service, state->'alert'->>'summary' AS summary FROM incident.incidents WHERE state->>'state' IN ('active', 'investigating', 'mitigating', 'verifying') ORDER BY incident_id LIMIT 100".query_as<Destination>()?
+        let items = rows.map({ r => {
+            let o = std.json.object()
+            o.push("incident_id", sre.doc.text(r.incident_id))
+            o.push("state", sre.doc.text(r.state))
+            if r.service is .Some(s) { o.push("service", sre.doc.text(s)) }
+            if r.summary is .Some(s) { o.push("summary", sre.doc.text(s)) }
+            o.finish()
+        } })
+        return http.Response.json(200, sre.doc.object([("items", sre.doc.list(items))]))
+    }
+    let current = get_state(alert_id)?
+    if route == 700 { return http.Response.json(200, state_view(current ?? fail denied(404, "triage_not_found"))) }
+    let actions = allowed_actions(who, if current is .Some(s) { s.status.clone() } else { "" })?
+    http.Response.json(200, sre.doc.object([
+        ("alert_id", sre.doc.text(alert_id)), ("triage_state", if current is .Some(s) { state_view(s) } else { .Null }),
+        ("allowed_actions", sre.doc.list(actions.map({ a => sre.doc.text(a) }))),
+    ]))
+}
+
+priv fn fields_of(operation: str) -> Option<Vec<str>> {
+    match operation {
+        "open_triage" => .Some(["operation", "expected_version"])
+        "triage_dismiss" => .Some(["operation", "expected_version", "reason"])
+        "triage_link" => .Some(["operation", "expected_version", "reason", "target_incident_id"])
+        "triage_declare" => .Some(["operation", "expected_version", "reason", "severity", "impact", "alert_context"])
+        _ => .None
+    }
+}
+
+priv fn post_command(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, sre.Background, sre.incident.Flow, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sql.Error, Denied } {
+    let key = req.header("idempotency-key") ?? ""
+    if !sre.vocabulary.is_idempotency_key(key) { fail denied(400, "invalid_idempotency_key") }
+    let raw = sre.json.parse(req.body_bytes()) ?? fail denied(400, "invalid_command")
+    let operation = sre.doc.str_at(raw, "operation") ?? ""
+    let .Some(fields) = fields_of(operation) else { fail denied(422, "validation_error") }
+    if (try sre.json.closed(raw, fields)).is_err() { fail denied(422, "validation_error") }
+    let bad = denied(400, "invalid_command")
+    let command = Command {
+        alert_id: req.param(0) ?? "", operation, key,
+        expected_version: sre.doc.int_at(raw, "expected_version") ?? fail bad,
+        reason: sre.json.opt_text(raw, "reason") catch { _ => fail bad },
+        severity: sre.json.opt_text(raw, "severity") catch { _ => fail bad },
+        impact: sre.json.opt_text(raw, "impact") catch { _ => fail bad },
+        target: sre.json.opt_text(raw, "target_incident_id") catch { _ => fail bad },
+        alert_context: match sre.doc.get(raw, "alert_context") { .Some(.Null) | .None => .None, .Some(v) => .Some(v) },
+    }
+    check(command)?
+    let a = admit(mut c, req, action_of(command.operation) ?? "")?
+    let done = run(a.caller.principal, command)?
+    if done.incident_id is .Some(incident_id) && done.investigation_run_id is .Some(run_id) {
+        sre.Background.submit(.Dispatch { incident_id: incident_id.clone(), run_id: run_id.clone() })
+    }
+    let d = done.decision
+    let o = std.json.object()
+    o.push("alert_id", sre.doc.text(command.alert_id))
+    for name in ["status", "incident_id", "expected_version"] { o.push(name, sre.doc.get(d, name) ?? .Null) }
+    o.push("reason", sre.doc.opt(command.reason))
+    for name in ["actor", "decided_at", "decision_origin", "responsible_system"] { o.push(name, sre.doc.get(d, name) ?? .Null) }
+    http.Response.json(done.status, o.finish())
+}

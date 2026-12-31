@@ -1,0 +1,125 @@
+/// Reads a request's fields and collects one message per field that failed, worded as the
+/// published 422 words them.
+namespace sre.signals
+
+pub struct Fields {
+    values: std.json.Value
+    from_query: bool
+    known: Vec<str>
+    problems: Vec<str>
+}
+
+pub fn Fields.of_body(v: Option<std.json.Value>, model: str) -> Fields fails { sre.gate.Refused } {
+    let body = v.clone() ?? .Null
+    if !sre.doc.is_object(body) { fail invalid(": Input should be a valid dictionary or instance of $model") }
+    Fields { values: body, from_query: false, known: [], problems: [] }
+}
+
+pub fn Fields.of_query(req: http.Request) -> Fields {
+    let o = std.json.object().finish()
+    for (name, value) in sre.wire.query_pairs(req) { sre.doc.set(mut o, name, .Str(value.clone())) }
+    Fields { values: o, from_query: true, known: [], problems: [] }
+}
+
+pub fn Fields.problem(mut f: Fields, name: str, message: str) { f.problems.push("$name: $message") }
+
+/// The trimmed text of a field. A required one that is missing, and any that is not text, is a
+/// problem; an optional one may be absent or null.
+pub fn Fields.text(mut f: Fields, name: str, required: bool) -> Option<str> {
+    f.known.push(name.clone())
+    match sre.doc.get(f.values, name) {
+        .None => {
+            if required { f.problem(name, "Field required") }
+            .None
+        }
+        .Some(.Str(s)) => .Some(if f.from_query { s.clone() } else { s.trim().clone() })
+        .Some(.Null) => {
+            if required { f.problem(name, "Input should be a valid string") }
+            .None
+        }
+        _ => {
+            f.problem(name, "Input should be a valid string")
+            .None
+        }
+    }
+}
+
+/// Text of 1 to `most` characters.
+pub fn Fields.sized(mut f: Fields, name: str, most: u64, required: bool) -> Option<str> {
+    let s = f.text(name, required) ?? return .None
+    if s.is_empty() {
+        f.problem(name, "String should have at least 1 character")
+        return .None
+    }
+    if !sre.json.sized(s, 1, most) {
+        f.problem(name, "String should have at most $most characters")
+        return .None
+    }
+    .Some(s)
+}
+
+/// Text that `ok` accepts; `pattern` is the rule the message shows.
+pub fn Fields.matching(mut f: Fields, name: str, pattern: str, required: bool, ok: str -> bool) -> Option<str> {
+    let s = f.text(name, required) ?? return .None
+    if !ok(s) {
+        f.problem(name, "String should match pattern '$pattern'")
+        return .None
+    }
+    .Some(s)
+}
+
+/// One of a closed set.
+pub fn Fields.choice(mut f: Fields, name: str, options: [str], shown: str, required: bool) -> Option<str> {
+    f.known.push(name.clone())
+    match sre.doc.get(f.values, name) {
+        .None => {
+            if required { f.problem(name, "Field required") }
+            .None
+        }
+        .Some(.Str(s)) => if sre.json.one_of(s, options) { .Some(s.clone()) } else {
+            f.problem(name, "Input should be $shown")
+            .None
+        }
+        .Some(.Null) if !required => .None
+        _ => {
+            f.problem(name, "Input should be $shown")
+            .None
+        }
+    }
+}
+
+/// An instant with an explicit zone.
+pub fn Fields.instant(mut f: Fields, name: str) -> Option<sre.time.Ts> {
+    f.known.push(name.clone())
+    let found = sre.doc.get(f.values, name) ?? return .None
+    if found is .Null { return .None }
+    let .Str(s) = found else {
+        f.problem(name, "Input should be a valid datetime")
+        return .None
+    }
+    if (try sre.time.parse(s)) is .Ok(t) { return .Some(t) }
+    if (try sre.time.parse("${s}Z")).is_ok() { f.problem(name, "Input should have timezone info") }
+    else if s.len() < 10 { f.problem(name, "Input should be a valid datetime or date, input is too short") }
+    else { f.problem(name, "Input should be a valid datetime or date, invalid character in year") }
+    .None
+}
+
+/// An integer within `1..=most`.
+pub fn Fields.count(mut f: Fields, name: str, fallback: i64, most: i64) -> i64 {
+    f.known.push(name.clone())
+    let s = sre.doc.str_at(f.values, name) ?? return fallback
+    let n = std.num.parse_i64(s) catch { _ => {
+        f.problem(name, "Input should be a valid integer, unable to parse string as an integer")
+        return fallback
+    } }
+    if n < 1 { f.problem(name, "Input should be greater than or equal to 1") }
+    if n > most { f.problem(name, "Input should be less than or equal to $most") }
+    n
+}
+
+/// Refuses the request when any field failed or is unknown.
+pub fn Fields.finish(f: Fields) fails { sre.gate.Refused } {
+    let all = f.problems.clone()
+    for key in sre.doc.keys(f.values) { if !f.known.contains(key) { all.push("$key: Extra inputs are not permitted") } }
+    if !all.is_empty() { fail invalid(std.text.join(all, "; ")) }
+}

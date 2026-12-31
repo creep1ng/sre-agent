@@ -1,0 +1,87 @@
+/// Scoped request bindings: the same key and payload replay, another payload conflicts.
+namespace sre.gate
+
+/// The retained key is bound to another payload or caller.
+@derive(Copy, Eq, Show)
+pub struct KeyConflict {}
+
+pub struct Binding {
+    pub scope: str
+    pub key_digest: str
+    pub payload_sha256: str
+    pub principal_id: str
+    pub method: str
+    pub path: str
+    /// `at_least_24h`, or `principal_lifetime` for a key that never expires.
+    pub kind: str
+    pub status: i64
+    pub resource_id: str
+}
+
+pub struct Replay { pub status: u16, pub payload: std.json.Value }
+
+@derive(sql.Row)
+priv struct Record { payload_sha256: str, principal_id: str, outcome: str }
+
+pub fn binding(a: Admitted, method: str, path: str, key: str, payload_sha256: str, resource_id: str) -> Binding {
+    let who = a.caller.principal.principal_id.clone()
+    Binding {
+        scope: "$who|$method|$path",
+        key_digest: sre.json.sha256_text("sre-idempotency-v1\0$key"),
+        payload_sha256: payload_sha256.clone(),
+        principal_id: who,
+        method: method.clone(),
+        path: path.clone(),
+        kind: "at_least_24h",
+        status: 201,
+        resource_id: resource_id.clone(),
+    }
+}
+
+/// The stored answer of this key, without claiming it.
+pub fn Binding.peek(b: Binding) -> Option<Replay>
+    needs { sql.Db, std.sys.Clock } fails { sql.Error, KeyConflict } {
+    let now = sre.time.now()
+    let row = sql"SELECT payload_sha256, principal_id, outcome FROM idempotency_records WHERE scope = ${b.scope} AND key_digest = ${b.key_digest} AND (expires_at IS NULL OR expires_at > $now)".query_opt<Record>()?
+    match row {
+        .None => .None
+        .Some(r) => {
+            if r.payload_sha256 != b.payload_sha256 { fail KeyConflict {} }
+            .Some(replay(r)?)
+        }
+    }
+}
+
+/// Claims the key for this request, or gives the answer it already got.
+pub fn Binding.claim(b: Binding) -> Option<Replay>
+    needs { sql.Db, std.sys.Clock } fails { sql.Error, KeyConflict } {
+    let now = sre.time.now()
+    let expires: Option<sre.time.Ts> = if b.kind == "at_least_24h" { .Some(now.plus_seconds(86_400)) } else { .None }
+    let _ = sql"DELETE FROM idempotency_records WHERE scope = ${b.scope} AND key_digest = ${b.key_digest} AND expires_at <= $now".exec()?
+    let o = std.json.object()
+    o.push("response_status", .Number(std.json.Number { text: "${b.status}" }))
+    o.push("resource_id", .Str(b.resource_id.clone()))
+    o.push("replayed", .Bool(false))
+    o.push("response_payload", std.json.object().finish())
+    let outcome = std.json.encode(o.finish())
+    let claimed = sql"INSERT INTO idempotency_records (scope, key_digest, payload_sha256, principal_id, method, canonical_path, binding, outcome, created_at, expires_at, transition_count) VALUES (${b.scope}, ${b.key_digest}, ${b.payload_sha256}, ${b.principal_id}, ${b.method}, ${b.path}, ${b.kind}, $outcome, $now, $expires, 1) ON CONFLICT (scope, key_digest) DO NOTHING".exec()?
+    if claimed == 1 { return .None }
+    let r = sql"SELECT payload_sha256, principal_id, outcome FROM idempotency_records WHERE scope = ${b.scope} AND key_digest = ${b.key_digest}".query_one<Record>()?
+    if r.payload_sha256 != b.payload_sha256 || r.principal_id != b.principal_id { fail KeyConflict {} }
+    .Some(replay(r)?)
+}
+
+/// Keeps the secret-free answer a replay gives.
+pub fn Binding.remember(b: Binding, payload: std.json.Value) needs { sql.Db } fails { sql.Error } {
+    let text = std.json.encode(payload)
+    let _ = sql"UPDATE idempotency_records SET outcome = jsonb_set(outcome, '{response_payload}', $text::jsonb) WHERE scope = ${b.scope} AND key_digest = ${b.key_digest}".exec()?
+}
+
+priv fn replay(r: Record) -> Replay fails { sql.Error } {
+    let .Some(outcome) = sre.json.parse(r.outcome) else { fail sql.Error.Decode }
+    let status = sre.json.nullable_int(outcome, "response_status") catch { _ => fail sql.Error.Decode }
+    Replay {
+        status: (status ?? fail sql.Error.Decode).to_u16(),
+        payload: sre.json.member(outcome, "response_payload") ?? std.json.object().finish(),
+    }
+}

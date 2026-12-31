@@ -1,0 +1,128 @@
+/// What the endpoints of a model can take and what they charge. Read for each admission and never
+/// kept, so its prices are always current.
+namespace sre.responses
+
+pub struct Endpoint {
+    pub provider: str
+    pub tag: str
+    pub max_prompt_tokens: i64
+    pub max_completion_tokens: i64
+    pub context_length: Option<i64>
+    pub prompt_price: Option<Dec>
+    pub completion_price: Option<Dec>
+    pub request_price: Option<Dec>
+}
+
+/// The catalog gave no usable, unambiguous metadata.
+@derive(Copy, Eq, Show)
+pub struct CatalogUnavailable {}
+
+/// The bounds of `model` at `provider`, or a refusal when any endpoint of the model is malformed.
+pub fn endpoint_bounds(model: str, provider: str) -> Endpoint
+    needs { http.Client, sre.Runtime } fails { CatalogUnavailable } {
+    let key = sre.Runtime.setting("OPENROUTER_MANAGEMENT_API_KEY") ?? fail CatalogUnavailable {}
+    let parts = model.split("/")
+    if parts.len() != 2 { fail CatalogUnavailable {} }
+    for part in parts { if part.is_empty() || part == "." || part == ".." { fail CatalogUnavailable {} } }
+    // A model id holds no character to escape but the colon.
+    let path = "/api/v1/models/${model.replace(":", "%3A")}/endpoints"
+    let body = read_models(path, key) ?? fail CatalogUnavailable {}
+    let data = sre.json.member(body, "data") ?? fail CatalogUnavailable {}
+    if !is_text(sre.json.member(data, "id"), model) { fail CatalogUnavailable {} }
+    let .Some(.List(raw)) = sre.json.member(data, "endpoints") else { fail CatalogUnavailable {} }
+    let endpoints: Vec<Endpoint> = []
+    for i in 0..raw.len() { endpoints.push(read_endpoint(raw.get(i))?) }
+    select(endpoints, provider)?
+}
+
+/// A tag such as `fireworks/us` names one endpoint; a provider alone may route to any of its
+/// endpoints, so the worst of them prices the request.
+priv fn select(endpoints: Vec<Endpoint>, provider: str) -> Endpoint fails { CatalogUnavailable } {
+    if provider.trim().is_empty() { fail CatalogUnavailable {} }
+    let exact = provider.contains("/")
+    let worst: Option<Endpoint> = .None
+    for e in endpoints {
+        let matches = if exact { std.text.eq_fold(e.tag, provider) } else {
+            std.text.eq_fold(e.provider, provider) || std.text.eq_fold(e.tag.split("/")[0], provider)
+        }
+        if matches { worst = .Some(match worst { .Some(so_far) => worse(so_far, e), .None => e.clone() }) }
+    }
+    worst ?? fail CatalogUnavailable {}
+}
+
+/// The highest prices and input bound, and the lowest output cap and window.
+priv fn worse(a: Endpoint, b: Endpoint) -> Endpoint {
+    Endpoint {
+        provider: a.provider.clone(),
+        tag: a.tag.clone(),
+        max_prompt_tokens: std.num.max(a.max_prompt_tokens, b.max_prompt_tokens),
+        max_completion_tokens: std.num.min(a.max_completion_tokens, b.max_completion_tokens),
+        context_length: if a.context_length is .Some(x) && b.context_length is .Some(y) { .Some(std.num.min(x, y)) } else { .None },
+        prompt_price: highest(a.prompt_price, b.prompt_price),
+        completion_price: highest(a.completion_price, b.completion_price),
+        request_price: highest(a.request_price, b.request_price),
+    }
+}
+
+/// An unknown price on either endpoint leaves the combined price unknown.
+priv fn highest(a: Option<Dec>, b: Option<Dec>) -> Option<Dec> {
+    if a is .Some(x) && b is .Some(y) { .Some(if y.cmp(x) is .Greater { y.clone() } else { x.clone() }) } else { .None }
+}
+
+priv fn read_endpoint(raw: std.json.Value) -> Endpoint fails { CatalogUnavailable } {
+    if !(raw is .Object { .. }) { fail CatalogUnavailable {} }
+    let provider = if sre.json.member(raw, "provider_name") is .Some(.Str(p)) { p.clone() } else { fail CatalogUnavailable {} }
+    if provider.trim().is_empty() { fail CatalogUnavailable {} }
+    let tag = match sre.json.member(raw, "tag") {
+        .None | .Some(.Null) => ""
+        .Some(.Str(t)) => t.clone()
+        _ => fail CatalogUnavailable {}
+    }
+    // Most endpoints publish no limit. Neither part can exceed the context window, so it caps
+    // the one that is missing.
+    let context_length = limit(raw, "context_length")?
+    let prompt = limit(raw, "max_prompt_tokens")?
+    let completion = limit(raw, "max_completion_tokens")?
+    let pricing = match sre.json.member(raw, "pricing") {
+        .None => std.json.object().finish()
+        .Some(p) if p is .Object { .. } => p
+        _ => fail CatalogUnavailable {}
+    }
+    Endpoint {
+        provider,
+        tag,
+        max_prompt_tokens: prompt ?? context_length ?? fail CatalogUnavailable {},
+        max_completion_tokens: completion ?? context_length ?? fail CatalogUnavailable {},
+        context_length,
+        prompt_price: price(pricing, "prompt")?,
+        completion_price: price(pricing, "completion")?,
+        // No fee per request means that none is charged; the other two prices stay unknown.
+        request_price: .Some(price(pricing, "request")? ?? Dec.zero()),
+    }
+}
+
+/// A positive whole number, or `None` for `null` or absent.
+priv fn limit(raw: std.json.Value, name: str) -> Option<i64> fails { CatalogUnavailable } {
+    match sre.json.member(raw, name) {
+        .None | .Some(.Null) => .None
+        .Some(.Number(n)) if is_whole(n) => {
+            let value = std.num.parse_i64(n.text) catch { _ => fail CatalogUnavailable {} }
+            if value <= 0 { fail CatalogUnavailable {} }
+            .Some(value)
+        }
+        _ => fail CatalogUnavailable {}
+    }
+}
+
+/// A nonnegative decimal text, or `None` for `null` or absent.
+priv fn price(pricing: std.json.Value, name: str) -> Option<Dec> fails { CatalogUnavailable } {
+    match sre.json.member(pricing, name) {
+        .None | .Some(.Null) => .None
+        .Some(.Str(s)) => {
+            let d = Dec.parse(s) ?? fail CatalogUnavailable {}
+            if d.is_negative() { fail CatalogUnavailable {} }
+            .Some(d)
+        }
+        _ => fail CatalogUnavailable {}
+    }
+}

@@ -1,0 +1,184 @@
+/// Model aliases: the stable names agents call, each assigned to one concrete model and router.
+/// An alias is an `llm_model` row of the catalog; only active ones are found here.
+namespace sre.control
+
+pub const ALIASES_CREATE: Operation = Operation { name: "aliases.create", action: "admin.write", resource_id: "model_aliases", reason: .Some("grant_matched") }
+pub const ALIASES_LIST: Operation = Operation { name: "aliases.list", action: "admin.read", resource_id: "model_aliases", reason: .Some("grant_matched") }
+pub const ALIASES_GET: Operation = Operation { name: "aliases.get", action: "admin.read", resource_id: "model_aliases", reason: .Some("grant_matched") }
+pub const ALIASES_ASSIGNMENT: Operation = Operation { name: "aliases.assignment.replace", action: "admin.write", resource_id: "model_aliases", reason: .Some("grant_matched") }
+pub const ALIASES_STATUS: Operation = Operation { name: "aliases.status.replace", action: "admin.write", resource_id: "model_aliases", reason: .Some("grant_matched") }
+
+@derive(std.Json, sql.Row)
+priv struct AliasView {
+    model_alias_id: str
+    alias: str
+    concrete_model: str
+    router: str
+    inference_provider: str
+    status: str
+    updated_at: sre.time.Ts
+}
+
+@derive(std.Json)
+priv struct AliasPage { items: Vec<AliasView>, limit: i64, truncated: bool }
+
+/// The catalog members are optional: an absent one takes the alias's own default.
+@derive(std.Json)
+priv struct AliasBody {
+    model_alias_id: str
+    alias: str
+    concrete_model: str
+    router: str
+    inference_provider: str
+    owner_id: Option<str>
+    source: Option<str>
+    source_ref: Option<str>
+    display_name: Option<str>
+    visibility: Option<str>
+    description: Option<str>
+    tags: Option<Vec<str>>
+}
+
+priv struct Assignment { concrete_model: str, router: str, inference_provider: str, expected: sre.time.Ts }
+
+priv fn alias_columns() -> sql.Query { sql"model_alias_id, alias, concrete_model, router, inference_provider, status, updated_at" }
+
+priv fn find_alias(id: str) -> Option<AliasView> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${alias_columns()} FROM resources WHERE resource_type = 'llm_model' AND model_alias_id = $id AND status = 'active'".query_opt<AliasView>()?
+}
+
+priv fn is_assignable(concrete_model: str, router: str, provider: str) -> bool {
+    is_concrete_model(concrete_model) && router == "openrouter" && sre.json.sized(provider, 1, 100)
+}
+
+priv fn alias_body(raw: std.json.Value) -> AliasBody fails { sre.json.Invalid } {
+    sre.json.closed(raw, ["model_alias_id", "alias", "concrete_model", "router", "inference_provider", "owner_id", "source", "source_ref", "display_name", "visibility", "description", "tags"])?
+    let tags: Option<Vec<str>> = match sre.json.member(raw, "tags") {
+        .None | .Some(.Null) => .None
+        _ => .Some(sre.json.texts(raw, "tags")?)
+    }
+    let b = AliasBody {
+        model_alias_id: sre.json.text(raw, "model_alias_id")?,
+        alias: sre.json.text(raw, "alias")?,
+        concrete_model: sre.json.text(raw, "concrete_model")?,
+        router: sre.json.text(raw, "router")?,
+        inference_provider: sre.json.text(raw, "inference_provider")?,
+        owner_id: sre.json.opt_text(raw, "owner_id")?,
+        source: sre.json.opt_text(raw, "source")?,
+        source_ref: sre.json.opt_text(raw, "source_ref")?,
+        display_name: sre.json.opt_text(raw, "display_name")?,
+        visibility: sre.json.opt_text(raw, "visibility")?,
+        description: sre.json.opt_text(raw, "description")?,
+        tags,
+    }
+    must(sre.vocabulary.is_identifier(b.model_alias_id) && is_name(b.alias, 3, 64))?
+    must(is_assignable(b.concrete_model, b.router, b.inference_provider))?
+    if b.owner_id is .Some(owner) { must(sre.vocabulary.is_identifier(owner))? }
+    if b.source is .Some(source) { must(source == "model_alias")? }
+    if b.source_ref is .Some(place) { must(is_catalog_id(place))? }
+    if b.display_name is .Some(name) { must(sre.json.sized(name, 1, 200))? }
+    if b.visibility is .Some(shown) { must(is_visibility(shown))? }
+    if b.description is .Some(text) { must(sre.json.sized(text, 0, 500))? }
+    if b.tags is .Some(list) { must(are_tags(list))? }
+    b
+}
+
+pub fn create_alias(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sql.Error } {
+    let key = idempotency_key(req)?
+    let raw = body(req)?
+    let b = alias_body(raw) catch { _ => fail invalid() }
+    let a = admit(mut c, req, ALIASES_CREATE)?
+    let bound = sre.gate.binding(a, "POST", "/v1/model-aliases", key, sre.json.sha256(sre.json.tree(b)), b.model_alias_id)
+    let made: Made = try {
+        sql.tx { mut tx => provide { sql.InTx(tx.id()) } { alias_once(mut c, bound, b)? } }?
+    } catch {
+        sre.gate.KeyConflict {} | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail idempotency_conflict()
+        e => fail e
+    }
+    made_response(mut c, made)
+}
+
+/// The new alias, audited in its transaction. By default it is owned by and sourced from itself,
+/// named by its alias and private, with no description and no tags.
+priv fn alias_once(mut c: sre.gate.Call, bound: sre.gate.Binding, b: AliasBody) -> Made
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sre.gate.KeyConflict, sql.Error } {
+    if bound.claim()? is .Some(replay) { return stored<AliasView>(replay)? }
+    let owner = b.owner_id ?? b.model_alias_id.clone()
+    let place = b.source_ref ?? b.model_alias_id.clone()
+    let name = b.display_name ?? b.alias.clone()
+    let shown = b.visibility ?? "private"
+    let description = b.description ?? ""
+    let none: Vec<str> = []
+    let tags = std.json.encode(b.tags ?? none)
+    let row = sql"INSERT INTO resources (resource_type, resource_id, status, updated_at, model_alias_id, alias, concrete_model, router, inference_provider, owner_id, source, source_ref, display_name, visibility, description, tags) VALUES ('llm_model', ${b.model_alias_id}, 'active', ${sre.time.now()}, ${b.model_alias_id}, ${b.alias}, ${b.concrete_model}, ${b.router}, ${b.inference_provider}, $owner, 'model_alias', $place, $name, $shown, $description, $tags) RETURNING ${alias_columns()}".returning_one<AliasView>()?
+    let payload = sre.json.tree(row)
+    bound.remember(payload)?
+    record(mut c, ALIASES_CREATE, 201)?
+    Made { status: 201, payload }
+}
+
+pub fn list_aliases(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let limit = page_limit(query(req, ["limit"])?)?
+    let _ = admit(mut c, req, ALIASES_LIST)?
+    let items = sql"SELECT ${alias_columns()} FROM resources WHERE resource_type = 'llm_model' AND status = 'active' ORDER BY model_alias_id, alias LIMIT ${limit + 1}".query_as<AliasView>()?
+    let truncated = items.len().to_i64() > limit
+    items.truncate(limit.to_u64())
+    http.Response.json(200, AliasPage { items, limit, truncated })
+}
+
+pub fn get_alias(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let id = identifier(req, 0)?
+    let _ = admit(mut c, req, ALIASES_GET)?
+    http.Response.json(200, find_alias(id)? ?? fail not_found())
+}
+
+priv fn assignment(raw: std.json.Value) -> Assignment fails { sre.json.Invalid } {
+    sre.json.closed(raw, ["concrete_model", "router", "inference_provider", "expected_updated_at"])?
+    let next = Assignment {
+        concrete_model: sre.json.text(raw, "concrete_model")?,
+        router: sre.json.text(raw, "router")?,
+        inference_provider: sre.json.text(raw, "inference_provider")?,
+        expected: sre.time.parse(sre.json.text(raw, "expected_updated_at")?)?,
+    }
+    must(is_assignable(next.concrete_model, next.router, next.inference_provider))?
+    next
+}
+
+pub fn replace_alias_assignment(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sql.Error } {
+    let id = identifier(req, 0)?
+    let raw = body(req)?
+    let next = assignment(raw) catch { _ => fail invalid() }
+    let _ = admit(mut c, req, ALIASES_ASSIGNMENT)?
+    change_alias(mut c, ALIASES_ASSIGNMENT, id, next.expected, sql"concrete_model = ${next.concrete_model}, router = ${next.router}, inference_provider = ${next.inference_provider}")?
+}
+
+pub fn replace_alias_status(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sql.Error } {
+    let id = identifier(req, 0)?
+    let (status, expected) = status_change(req)?
+    let _ = admit(mut c, req, ALIASES_STATUS)?
+    change_alias(mut c, ALIASES_STATUS, id, expected, sql"status = $status")?
+}
+
+/// Applies `change` to an active alias last updated at `expected`. The answer, found or not, is
+/// audited in the same transaction.
+priv fn change_alias(mut c: sre.gate.Call, op: Operation, id: str, expected: sre.time.Ts, change: sql.Query) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sql.Error } {
+    let changed: Option<AliasView> = sql.tx { mut tx => provide { sql.InTx(tx.id()) } { change_once(mut c, op, id, expected, change)? } }?
+    http.Response.json(200, changed ?? fail not_found())
+}
+
+priv fn change_once(mut c: sre.gate.Call, op: Operation, id: str, expected: sre.time.Ts, change: sql.Query) -> Option<AliasView>
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sql.Error } {
+    let changed = sql"UPDATE resources SET $change, updated_at = ${sre.time.now()} WHERE resource_type = 'llm_model' AND model_alias_id = $id AND status = 'active' AND updated_at = $expected RETURNING ${alias_columns()}".returning_opt<AliasView>()?
+    if changed is .Some(_) { record(mut c, op, 200)? }
+    else {
+        if find_alias(id)? is .Some(_) { fail status_conflict() }
+        record(mut c, op, 404, .Some("resource_not_found"))?
+    }
+    changed
+}

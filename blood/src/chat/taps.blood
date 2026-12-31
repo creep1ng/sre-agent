@@ -1,0 +1,68 @@
+/// Carries out in the API what a Telegram tap decided.
+///
+/// The gateway faces the internet and holds no key to act as someone: it verifies the tap and
+/// queues the command. This worker claims each tap and sends it down the console's path, then
+/// writes the outcome back and queues what the chat must see when the tap decided nothing. A tap
+/// is replayed after two minutes if the API died with it; its idempotency key makes the replay
+/// answer the first result instead of deciding twice.
+namespace sre.chat
+
+priv const MAX_TAP_ATTEMPTS: i64 = 5
+priv const IDLE_MS: i64 = 500
+
+@derive(sql.Row)
+priv struct Tap { tap_id: i64, idempotency_key: str, chat_id: i64, decision_message_id: i64, principal_id: str, incident_id: str, run_id: str, body: str }
+
+/// Carries out taps until `stopping` opens.
+pub fn take_taps(stopping: std.sync.Latch)
+    needs { sql.Db, sre.Runtime, sre.Background, sre.incident.Flow, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    loop {
+        let worked = take_tap() catch { _ => {
+            // Not what failed: the row and the command may carry incident content.
+            std.sys.Stdio.eprintln("a chat tap was not carried out")
+            false
+        } }
+        if stopping.wait_timeout(std.time.millis(if worked { 0 } else { IDLE_MS })) { return }
+    }
+}
+
+/// Carries out the oldest due tap; false when none is due.
+priv fn take_tap() -> bool
+    needs { sql.Db, sre.Runtime, sre.Background, sre.incident.Flow, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Broken, sql.Error } {
+    let claimed = sql"UPDATE incident.chat_taps SET claimed_at = clock_timestamp(), attempts = attempts + 1 WHERE tap_id = (SELECT tap_id FROM incident.chat_taps WHERE done_at IS NULL AND attempts < $MAX_TAP_ATTEMPTS AND (claimed_at IS NULL OR claimed_at < clock_timestamp() - interval '2 minutes') ORDER BY tap_id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING tap_id, idempotency_key, chat_id, decision_message_id, principal_id, incident_id, run_id, body".returning_opt<Tap>()?
+    let .Some(tap) = claimed else { return false }
+    let ended = sre.incident.send_linked(tap.principal_id, "telegram", tap.incident_id, tap.run_id, document(.Some(tap.body.clone())), tap.idempotency_key)?
+    sql.tx { mut tx => provide { sql.InTx(tx.id()) } {
+        let code: Option<str> = if ended.status < 400 { .None } else { follow_up(tap, ended)? }
+        let _ = sql"UPDATE incident.chat_taps SET done_at = clock_timestamp(), status_code = ${ended.status.to_i64()}, error_code = $code WHERE tap_id = ${tap.tap_id}".exec()?
+    } }?
+    true
+}
+
+/// Queues what the chat must see when the tap decided nothing; the outcome's code.
+priv fn follow_up(tap: Tap, ended: sre.gate.Ended) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Broken, sql.Error } {
+    let update = std.json.object()
+    update.push("target", sre.doc.int(tap.decision_message_id))
+    update.push("incident_id", .Str(tap.incident_id.clone()))
+    let once = "tap:${tap.tap_id}"
+    if refusal_reason(ended.code ?? "") is .Some(_) {
+        // Nothing moved: the buttons stay, and the message says why.
+        update.push("refused", sre.doc.opt(ended.code))
+        update.push("at", .Str(at_utc(sre.time.now()).isoformat()))
+        enqueue_with(tap.chat_id, "decision_update", once, update.finish())?
+        return ended.code.clone()
+    }
+    let payload = document(sql"SELECT payload FROM incident.chat_outbox WHERE message_id = ${tap.decision_message_id}".scalar_opt<str>()?)
+    // Only whether it still asks matters here, not how it reads.
+    let shown = mitigation_decision(Look { zone: "UTC", console: "" }, payload)?
+    let version = sql"SELECT version FROM incident.incidents WHERE incident_id = ${tap.incident_id}".scalar<i64>()?
+    if ended.status != 409 || !asks_decision(shown.keyboard) || sre.doc.int_at(payload, "incident_version") == .Some(version) { return ended.code.clone() }
+    // Still waiting, but on another version: the same tap would stay stale forever.
+    update.push("stale", .Bool(true))
+    enqueue_with(tap.chat_id, "decision_update", once, update.finish())?
+    let fresh = payload.clone()
+    sre.doc.set(mut fresh, "token", .Str(sre.gate.new_id()?.replace("-", "")))
+    sre.doc.set(mut fresh, "incident_version", sre.doc.int(version))
+    enqueue_with(tap.chat_id, "mitigation_decision", "mitigation_decision:${need_text(payload, "run_id")?}:${need_text(payload, "mitigation_id")?}:$version", fresh)?
+    .Some("incident_changed")
+}

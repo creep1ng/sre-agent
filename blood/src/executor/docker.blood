@@ -1,0 +1,114 @@
+/// The fixed list of Docker Engine calls the executor makes, through docker-socket-proxy.
+///
+/// Every function is one endpoint of the `containers` or `images` family, the only ones the proxy
+/// forwards. No path is built from a request value: only from a container id the daemon itself
+/// returned, or an image reference the catalog composed.
+namespace sre.executor
+
+/// Each phase of a call may take 30 seconds; a whole one has no other limit.
+priv const PATIENCE: http.ClientTimeout = http.ClientTimeout { connect_ms: 30_000, headers_ms: 30_000, total_ms: 0, idle_ms: 30_000 }
+priv const MAX_ANSWER_BYTES: u64 = 67_108_864
+
+/// One call to the daemon. An answer that is not JSON gives `Null`.
+priv fn docker(base: str, method: http.Method, path: str, query: [(str, str)], expected: [u16], body: Option<std.json.Value> = .None) -> std.json.Value
+    needs { http.Client } fails { Fault } {
+    let url = "$base$path"
+    for i in 0..query.len() {
+        url.push(if i == 0 { "?" } else { "&" })
+        url.push(query[i].0)
+        url.push("=")
+        std.url.encode_component(mut url, query[i].1)
+    }
+    let req = http.ClientRequest { method, url, timeout: PATIENCE, max_response_bytes: MAX_ANSWER_BYTES }
+    if body is .Some(v) { req = req.with_json_body(std.json.encode(v)) }
+    let got = http.Client.execute(req) catch {
+        http.ClientError.Request { kind: .Timeout { .. }, .. } => fail Fault.Timeout
+        _ => fail Fault.Unavailable
+    }
+    let call = "${verb(method)} $path"
+    if got.status == 404 { fail Fault.NotFound }
+    if got.status >= 500 { fail Fault.Unavailable }
+    if !one_of_status(got.status, expected) { fail Fault.Invalid { detail: "$call -> ${got.status}" } }
+    if !(got.headers.get("content-type") ?? "").contains("application/json") { return .Null }
+    sre.json.parse(got.body) ?? fail Fault.Invalid { detail: "$call -> non-JSON body" }
+}
+
+priv fn one_of_status(status: u16, expected: [u16]) -> bool {
+    for e in expected { if e == status { return true } }
+    false
+}
+
+priv fn verb(m: http.Method) -> str { match m { .Get => "GET", .Post => "POST", .Delete => "DELETE", _ => "PUT" } }
+
+priv fn ping(base: str) needs { http.Client } fails { Fault } {
+    let _ = docker(base, .Get, "/_ping", [], [200])?
+}
+
+/// Every container, running or not, that carries all the labels.
+priv fn list_containers(base: str, labels: [(str, str)]) -> Vec<std.json.Value> needs { http.Client } fails { Fault } {
+    let wanted: Vec<std.json.Value> = []
+    for pair in labels { wanted.push(.Str("${pair.0}=${pair.1}")) }
+    let rows = docker(base, .Get, "/containers/json", [("all", "true"), ("filters", filter("label", wanted))], [200])?
+    if rows.is_array() { listed(rows)? } else { [] }
+}
+
+priv fn filter(key: str, wanted: Vec<std.json.Value>) -> str {
+    let o = std.json.object()
+    o.push(key, list(wanted))
+    std.json.encode(o.finish())
+}
+
+priv fn inspect_container(base: str, id: str) -> std.json.Value needs { http.Client } fails { Fault } {
+    object_answer(docker(base, .Get, "/containers/$id/json", [], [200])?)?
+}
+
+priv fn inspect_image(base: str, reference: str) -> std.json.Value needs { http.Client } fails { Fault } {
+    object_answer(docker(base, .Get, "/images/$reference/json", [], [200])?)?
+}
+
+priv fn object_answer(v: std.json.Value) -> std.json.Value fails { Fault } {
+    // An empty list reads as an empty object; it still lacks every member asked of it later.
+    if v.is_object() { v.clone() } else if v.is_array() && v.len() == 0 { std.json.object().finish() } else { fail Fault.Crash }
+}
+
+/// The tags of `repository` in the local image store, sorted, each once.
+priv fn list_image_tags(base: str, repository: str) -> Vec<str> needs { http.Client } fails { Fault } {
+    let images = docker(base, .Get, "/images/json", [("filters", filter("reference", [text(repository)]))], [200])?
+    let prefix = "$repository:"
+    let out: Vec<str> = []
+    for image in listed(images)? {
+        for tag in items(image, "RepoTags")? {
+            let name = tag.as_str() ?? fail Fault.Crash
+            if !name.starts_with(prefix) { continue }
+            let short = name[prefix.len()..].clone()
+            if !out.contains(short) { out.push(short) }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn create_container(base: str, name: str, body: std.json.Value) -> str needs { http.Client } fails { Fault } {
+    let made = docker(base, .Post, "/containers/create", [("name", name.clone())], [201], .Some(body.clone()))?
+    sre.json.spelled(need(made, "Id")?)
+}
+
+priv fn start_container(base: str, id: str) needs { http.Client } fails { Fault } {
+    let _ = docker(base, .Post, "/containers/$id/start", [], [204, 304])?
+}
+
+priv fn stop_container(base: str, id: str) needs { http.Client } fails { Fault } {
+    let _ = docker(base, .Post, "/containers/$id/stop", [("t", "10")], [204, 304])?
+}
+
+priv fn restart_container(base: str, id: str) needs { http.Client } fails { Fault } {
+    let _ = docker(base, .Post, "/containers/$id/restart", [("t", "10")], [204])?
+}
+
+priv fn rename_container(base: str, id: str, name: str) needs { http.Client } fails { Fault } {
+    let _ = docker(base, .Post, "/containers/$id/rename", [("name", name.clone())], [204])?
+}
+
+priv fn remove_container(base: str, id: str) needs { http.Client } fails { Fault } {
+    let _ = docker(base, .Delete, "/containers/$id", [], [204])?
+}

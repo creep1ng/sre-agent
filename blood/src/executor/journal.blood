@@ -1,0 +1,251 @@
+/// The executions journal: append-only intent and result lines, read again at start so the
+/// idempotency keys outlive a restart.
+///
+/// A last line cut off mid-write is replaced, atomically, by a complete `truncated` record that
+/// keeps the fragment and whatever key it still names, which then answers `execution_unknown`. A
+/// damaged line before the last one, or a journal that cannot be written, is a `problem` instead:
+/// the service starts but refuses every operation until an operator repairs the file or the volume.
+namespace sre.executor
+
+pub struct Problem { pub code: str, pub reason: str }
+
+pub shareable service Journal {
+    fn problem() -> Option<Problem>
+    /// The last record of a key.
+    fn find(binding: str) -> Option<std.json.Value>
+    fn results() -> Vec<std.json.Value>
+    /// Takes a record, on disk before it returns when it is an intent.
+    fn append(record: std.json.Value) fails { Fault }
+}
+
+pub struct Journaled {
+    pub records: Map<str, std.json.Value> = Map.new()
+    pub results: Vec<std.json.Value> = []
+    pub problem: Option<Problem> = .None
+}
+
+pub layer Journal.File(move path: str): Journal needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let state: std.sync.Mutex<Journaled> = open_journal(path)
+
+    fn problem() -> Option<Problem> { state.with { mut j => j.problem.clone() } }
+    fn find(binding: str) -> Option<std.json.Value> { state.with { mut j => j.records.lookup(binding) } }
+    fn results() -> Vec<std.json.Value> { state.with { mut j => j.results.clone() } }
+    fn append(record: std.json.Value) fails { Fault } {
+        state.with { mut j =>
+            write_line(path, record) catch { e => fail Fault.Unwritable { reason: e.kind.message() } }
+            let _ = index(mut j, record)
+        }
+    }
+}
+
+priv fn open_journal(path: str) -> std.sync.Mutex<Journaled> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let j = Journaled {}
+    try { load_journal(mut j, path)? } catch { e =>
+        j.problem = .Some(Problem { code: "journal_unwritable", reason: "the journal cannot be written: ${e.why}" })
+    }
+    if j.problem is .Some(p) { std.sys.Stdio.eprintln("deploy-executor journal $path: ${p.reason}") }
+    std.sync.Mutex.new(move j)
+}
+
+priv struct Unusable { why: str }
+
+priv fn load_journal(mut j: Journaled, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Unusable } {
+    let parent = directory(path)
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        if !writable(parent) { fail Unusable { why: "$parent is not writable" } }
+        if std.sys.Fs.exists(path)? { read_journal(mut j, path, std.sys.Fs.read(path)?)? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Unusable { why: kind.message() }
+        e => fail e
+    }
+}
+
+priv fn directory(path: str) -> str { std.path.parent(path) catch { _ => "." } }
+
+/// Whether an entry can be created in `parent`: a read-only volume says yes to its mode bits.
+priv fn writable(parent: str) -> bool needs { std.sys.Fs } {
+    let probe = std.path.join(parent, ".journal-writable")
+    try {
+        std.sys.Fs.close(move std.sys.Fs.open(probe, .Append)?)?
+        std.sys.Fs.remove(probe)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+priv fn read_journal(mut j: Journaled, path: str, raw: Vec<u8>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    // (line number, start, end) of every line that is not blank.
+    let lines: Vec<(u64, u64, u64)> = []
+    let start: u64 = 0
+    let n: u64 = 1
+    for i in 0..=raw.len() {
+        if i < raw.len() && raw[i] != '\n' { continue }
+        let filled = false
+        for k in start..i { if !blank(raw[k]) { filled = true } }
+        if filled { lines.push((n, start, i)) }
+        start = i + 1
+        n += 1
+    }
+    for p in 0..lines.len() {
+        let (at, from, to) = lines[p]
+        match sre.json.parse(raw.view_of()[from..to]) {
+            .None => {
+                if p + 1 == lines.len() { return recover_tail(mut j, path, raw, from, to)? }
+                damaged(mut j, "line $at of the journal is not a complete record")
+            }
+            .Some(record) => if !index(mut j, record) { damaged(mut j, "line $at of the journal is not a journal record") }
+        }
+    }
+    if lines.len() > 0 && j.problem is .None && raw[raw.len() - 1] != '\n' {
+        // A complete last record that lost its newline.
+        write_bytes(path, .Append, b"\n", true)?
+    }
+}
+
+priv fn damaged(mut j: Journaled, reason: str) {
+    if j.problem is .None { j.problem = .Some(Problem { code: "journal_corrupt", reason: reason.clone() }) }
+}
+
+/// Takes a record in; false when it is not one.
+priv fn index(mut j: Journaled, record: std.json.Value) -> bool {
+    let .Some(kind) = record.get_view("kind") else { return false }
+    let truncated = is_text(kind, "truncated")
+    match record.get_view("binding") {
+        .Some(.Str(binding)) => { let _ = j.records.insert(binding.clone(), record.clone()) }
+        .Some(.List(_)) | .Some(.Object { .. }) => return false
+        .None => if !truncated { return false }
+        _ => {}
+    }
+    if truncated {
+        // The operation may have run: it is listed as unknown.
+        let error = std.json.object()
+        error.push("code", text("execution_unknown"))
+        error.push("message", text("the journal's last line was cut off; this may have run"))
+        let o = std.json.object()
+        o.push("status", number(409))
+        o.push("error", error.finish())
+        for name in ["execution_id", "operation", "service", "parameters", "recovered_at"] {
+            if record.get_view(name) is .Some(value) { o.push(name, value.to_owned()) }
+        }
+        j.results.push(o.finish())
+        return true
+    }
+    if !is_text(kind, "result") { return true }
+    let .Some(status) = record.get_view("status") else { return false }
+    let .Some(.Object { keys, values }) = record.get_view("response") else { return false }
+    let o = std.json.object()
+    o.push("status", status.to_owned())
+    let entry = o.finish()
+    for i in 0..keys.len() { entry = with(entry, keys.get(i), values.get(i)) }
+    j.results.push(entry)
+    true
+}
+
+/// Replaces a cut last line with a complete record of what it still tells.
+priv fn recover_tail(mut j: Journaled, path: str, raw: Vec<u8>, from: u64, to: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let fragment = std.text.from_utf8_lossy(raw.view_of()[from..to])
+    let record = truncated_record(fragment, stamp_ms(sre.time.now(), "+00:00"))
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(raw.view_of()[0..from])
+    out.push_str(sre.json.compact(record))
+    out.push_byte('\n')
+    let temporary = "$path.recovering"
+    write_bytes(temporary, .Truncate, out, true)?
+    std.sys.Fs.rename(temporary, path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(directory(path)))?
+    let known = match record.get_view("binding") { .Some(b) => sre.json.spelled(b), .None => "(not recoverable)" }
+    std.sys.Stdio.eprintln("deploy-executor journal: the last line was cut off mid-write; kept as a truncated record for binding $known, which answers execution_unknown")
+    let _ = index(mut j, record)
+}
+
+priv fn truncated_record(fragment: str, recovered_at: str) -> std.json.Value {
+    let record = std.json.object().finish()
+    record = with(record, "kind", text("truncated"))
+    let at: u64 = 0
+    while at < fragment.len() {
+        let next = at + 1
+        if pair_at(fragment, at) is .Some((name, value, end)) {
+            if sre.json.one_of(name, ["binding", "payload_digest", "execution_id", "operation", "service"]) {
+                record = with(record, name, text(value))
+                next = end
+            }
+        }
+        at = next
+    }
+    // A rollback's to_tag tells the operator which version it may have rolled to.
+    let parameters = std.json.object().finish()
+    if (try fragment.find("\"parameters\":{")) is .Ok(found) {
+        let next = found + 14
+        while pair_at(fragment, next) is .Some((name, value, end)) {
+            parameters = with(parameters, name, text(value))
+            next = if end < fragment.len() && fragment.byte(end) == ',' { end + 1 } else { end }
+        }
+    }
+    if parameters.len() > 0 { record = with(record, "parameters", parameters) }
+    record = with(record, "fragment", text(fragment))
+    with(record, "recovered_at", text(recovered_at))
+}
+
+/// `"name":"value"` starting at `at`, whole and without escapes, and where it ends.
+priv fn pair_at(s: str, at: u64) -> Option<(str, str, u64)> {
+    if at >= s.len() || s.byte(at) != '"' { return .None }
+    let name_end = at + 1
+    while name_end < s.len() && word(s.byte(name_end)) { name_end += 1 }
+    if name_end == at + 1 || !s.matches_at(name_end, "\":\"") { return .None }
+    let start = name_end + 3
+    let end = start
+    while end < s.len() && s.byte(end) != '"' && s.byte(end) != '\\' { end += 1 }
+    if end >= s.len() || s.byte(end) != '"' { return .None }
+    .Some((s[at + 1..name_end].clone(), s[start..end].clone(), end + 1))
+}
+
+priv fn word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128
+}
+
+/// `2026-12-31T19:52:39.123` and the zone: always three fraction digits.
+priv fn stamp_ms(t: sre.time.Ts, zone: str) -> str {
+    let whole = sre.time.Ts { micros: t.micros - std.i64.rem_floor(t.micros, 1_000_000) }.iso()
+    let ms = "${std.i64.rem_floor(t.micros, 1_000_000) / 1000 + 1000}"
+    "${whole[0..19]}.${ms[1..]}$zone"
+}
+
+priv fn write_line(path: str, record: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let line = "${sre.json.compact(record)}\n"
+    // An intent is on disk before the first call to the daemon.
+    let durable = is_kind(record, "intent")
+    write_bytes(path, .Append, std.bytes.of_str(line), durable)?
+}
+
+/// Writes at the end of `path`. A partial write must not leave a fragment for the next record to
+/// glue onto, or the next start would find a damaged journal: the file goes back to its size.
+priv fn write_bytes(path: str, how: std.sys.OpenHow, bytes: [u8], durable: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, how)?
+    let size: u64 = 0
+    let wrote = try {
+        size = std.sys.Fs.size(fd)?
+        std.sys.Fs.write_all(fd, bytes)?
+        if durable { std.sys.Fs.sync(fd, .Stable)? }
+    }
+    let cut: Result<(), std.sys.IoError> = if wrote is .Err(_) { try std.sys.Fs.truncate(fd, size) } else { .Ok(()) }
+    let closed = try std.sys.Fs.close(move fd)
+    cut?
+    wrote?
+    closed?
+    if size == 0 { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(directory(path)))? }
+}
+
+test "a cut line keeps the names it still tells" {
+    let cut = r#"{"kind":"intent","binding":"deployment.rollback:ab","payload_digest":"cd","service":"probe","parameters":{"to_tag":"1.0.0"},"requested_at":"2026-"#
+    let record = truncated_record(cut, "now")
+    assert sre.json.compact(with(record, "fragment", text(""))) == r#"{"kind":"truncated","binding":"deployment.rollback:ab","payload_digest":"cd","service":"probe","parameters":{"to_tag":"1.0.0"},"fragment":"","recovered_at":"now"}"#
+}
+
+test "an instant always has three fraction digits" {
+    assert stamp_ms(sre.time.parse("2026-12-31T19:52:39Z") ?? sre.time.Ts { micros: 0 }, "Z") == "2026-12-31T19:52:39.000Z"
+    assert stamp_ms(sre.time.Ts { micros: 7_999 }, "+00:00") == "1970-01-01T00:00:00.007+00:00"
+}

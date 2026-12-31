@@ -1,0 +1,471 @@
+/// The command runtime: executes only named transitions of the pinned workflow.
+namespace sre.incident
+
+/// Who a command is attributed to.
+pub struct Actor {
+    pub principal_id: str
+    pub display_name: Option<str> = .None
+}
+
+priv fn actor_document(a: Option<Actor>) -> std.json.Value {
+    let .Some(who) = a else { return .Null }
+    sre.doc.object([
+        ("principal_id", sre.doc.text(who.principal_id)),
+        ("display_name", sre.doc.opt(who.display_name)),
+        ("reference_version", sre.doc.text("1.0.0")),
+    ])
+}
+
+pub struct Command {
+    pub command_id: str
+    pub incident_id: str
+    pub run_id: str
+    pub transition_id: str
+    /// `human`, `agent` or `system`.
+    pub actor: str
+    pub actor_reference: Option<Actor> = .None
+    pub outcome: Option<str> = .None
+    pub approval: bool = false
+    pub expected_version: Option<i64> = .None
+    pub dispatch_id: Option<str> = .None
+    pub turn_id: Option<str> = .None
+    /// An object, or null for none.
+    pub inputs: std.json.Value = .Null
+    pub extra_events: Vec<EventDraft> = []
+    pub turns: Vec<Turn> = []
+    /// The deploy-executor's receipt for the operation an approval ran.
+    pub execution: Option<std.json.Value> = .None
+}
+
+/// What the caller asked for. The receipt and the turns are what the command did, so a retry
+/// hashes the same without them.
+pub fn Command.payload_sha256(c: Command) -> str {
+    let o = std.json.object()
+    o.push("command_id", sre.doc.text(c.command_id))
+    o.push("incident_id", sre.doc.text(c.incident_id))
+    o.push("run_id", sre.doc.text(c.run_id))
+    o.push("transition_id", sre.doc.text(c.transition_id))
+    o.push("actor", sre.doc.text(c.actor))
+    o.push("actor_reference", actor_document(c.actor_reference))
+    o.push("outcome", sre.doc.opt(c.outcome))
+    o.push("approval", sre.doc.flag(c.approval))
+    if c.expected_version is .Some(v) { o.push("expected_incident_version", sre.doc.int(v)) }
+    if c.dispatch_id is .Some(_) { o.push("dispatch_id", sre.doc.opt(c.dispatch_id)) }
+    o.push("turn_id", sre.doc.opt(c.turn_id))
+    o.push("inputs", c.inputs)
+    if !c.extra_events.is_empty() {
+        o.push("extra_events", sre.doc.list(c.extra_events.map({ e => sre.doc.object([
+            ("event_id", sre.doc.text(e.event_id)), ("kind", sre.doc.text(e.kind)), ("payload", e.payload.clone()),
+            ("occurred_at", sre.doc.text(e.occurred_at.isoformat())), ("turn_id", sre.doc.opt(e.turn_id)),
+        ]) })))
+    }
+    sre.json.sha256(o.finish())
+}
+
+/// The clock and the identifiers of one execution. Triage derives them from its key, so a retry
+/// that lost its answer cannot create a second incident.
+@derive(Copy)
+pub struct Moment { pub now: sre.time.Ts }
+
+pub struct Minting { pub now: sre.time.Ts, pub suffix: Option<str> = .None }
+
+pub fn at_now() -> Minting needs { std.sys.Clock } { Minting { now: sre.time.now() } }
+
+priv fn Minting.id(m: Minting, prefix: str) -> str needs { std.sys.Random } fails { sql.Error } {
+    match m.suffix {
+        .Some(s) => "$prefix-$s"
+        .None => mint(prefix)?
+    }
+}
+
+/// Every how many run versions a snapshot is taken.
+priv const SNAPSHOT_EVERY: i64 = 5
+
+/// Executes one command, or gives back what it already did. The caller owns the transaction.
+pub fn execute(c: Command, m: Minting) -> Outcome
+    needs { sql.Db, Flow, std.sys.Random } fails { sql.Error, Rejected } {
+    let payload = c.payload_sha256()
+    lock_command(c.incident_id, c.command_id)?
+    if committed(c.incident_id, c.command_id, payload)? is .Some(done) { return done }
+    let .Some(incident) = get_incident(c.incident_id)? else { fail Rejected { why: .IncidentNotFound } }
+    let .Some(run) = get_run(c.run_id, c.incident_id)? else { fail Rejected { why: .RunNotFound } }
+    apply(c, payload, incident, run, m)?
+}
+
+/// The transition that opens a run for each public objective.
+pub fn objective_transition(objective: str) -> Option<str> {
+    match objective {
+        "triage" => .Some("open_triage")
+        "investigate" => .Some("start_investigation")
+        "mitigate" => .Some("propose_mitigation")
+        "postmortem" => .Some("start_postmortem")
+        _ => .None
+    }
+}
+
+pub struct RunStart {
+    pub command_id: str
+    pub incident_id: str
+    pub objective: str
+    pub actor: str
+    pub actor_reference: Option<Actor> = .None
+}
+
+/// Opens a run for an objective and executes its first transition in the same transaction, so
+/// a run never exists without the snapshot its replay needs.
+pub fn start_run(r: RunStart, m: Minting) -> Outcome
+    needs { sql.Db, Flow, std.sys.Random } fails { sql.Error, Rejected } {
+    let .Some(transition) = objective_transition(r.objective) else { fail Rejected { why: .InvalidTransition } }
+    let payload = sre.json.sha256(sre.doc.object([
+        ("incident_id", sre.doc.text(r.incident_id)), ("objective", sre.doc.text(r.objective)), ("actor", sre.doc.text(r.actor)),
+        ("actor_reference", actor_document(r.actor_reference)), ("resume_from_run_id", .Null),
+    ]))
+    lock_command(r.incident_id, r.command_id)?
+    if committed(r.incident_id, r.command_id, payload)? is .Some(done) { return done }
+    let .Some(incident) = get_incident(r.incident_id)? else { fail Rejected { why: .IncidentNotFound } }
+    let state = sre.doc.str_at(incident.state.value, "state") ?? ""
+    let inputs: std.json.Value = .Null
+    if r.objective == "investigate" && state == "investigating" {
+        // A retry: the incident is still under investigation but its runs ended. A person or the
+        // system reopens it, never beside a run that still works or waits for a human.
+        if r.actor != "human" && r.actor != "system" { fail Rejected { why: .InvalidTransition } }
+        refuse_beside_live_run(incident)?
+        transition = "continue_investigation"
+        inputs = sre.doc.object([(if r.actor == "human" { "human_retry" } else { "retry" }, .Bool(true))])
+    }
+    let opened = sre.doc.object([
+        ("workflow_version", sre.doc.text(WORKFLOW_VERSION)),
+        ("current_state", sre.doc.get(incident.state.value, "state") ?? .Null),
+        ("status", sre.doc.text("running")),
+    ])
+    let run = add_run(m.id("run")?, r.incident_id, opened, m.now)?
+    let c = Command {
+        command_id: r.command_id.clone(), incident_id: r.incident_id.clone(), run_id: run.run_id.clone(),
+        transition_id: transition, actor: r.actor.clone(), actor_reference: r.actor_reference.clone(), inputs,
+    }
+    apply(c, payload, incident, run, m)?
+}
+
+priv fn refuse_beside_live_run(incident: Incident) needs { sql.Db } fails { sql.Error, Rejected } {
+    let state = sre.doc.str_at(incident.state.value, "state")
+    for run in list_runs(incident.incident_id)? {
+        let s = run.state.value
+        let status = sre.doc.str_at(s, "status") ?? ""
+        // A denied run stored before escalation ended runs waits for `escalate`, which nothing accepts.
+        if sre.doc.str_at(s, "current_state") == state && (status == "running" || status == "awaiting_human")
+            && sre.doc.str_at(s, "pending_command") != .Some("escalate") { fail Rejected { why: .InvalidTransition } }
+    }
+}
+
+priv fn supported(incident: std.json.Value, run: std.json.Value) needs { Flow } fails { Rejected } {
+    let name = sre.doc.str_at(incident, "state") ?? ""
+    if sre.doc.str_at(incident, "workflow_id") != .Some(WORKFLOW_ID.clone())
+        || sre.doc.str_at(incident, "workflow_version") != .Some(WORKFLOW_VERSION.clone())
+        || sre.doc.str_at(run, "workflow_version") != .Some(WORKFLOW_VERSION.clone())
+        || !Flow.has_state(name) || sre.doc.str_at(run, "current_state") != .Some(name) { fail Rejected { why: .InvalidTransition } }
+}
+
+/// The aggregate as it stands, when this workflow version can read it.
+pub fn current(incident_id: str, run_id: str) -> (Incident, Run)
+    needs { sql.Db, Flow } fails { sql.Error, Rejected } {
+    let .Some(incident) = get_incident(incident_id)? else { fail Rejected { why: .IncidentNotFound } }
+    let .Some(run) = get_run(run_id, incident_id)? else { fail Rejected { why: .RunNotFound } }
+    supported(incident.state.value, run.state.value)?
+    (incident, run)
+}
+
+priv fn apply(c: Command, payload_sha256: str, incident: Incident, run: Run, m: Minting) -> Outcome
+    needs { sql.Db, Flow, std.sys.Random } fails { sql.Error, Rejected } {
+    supported(incident.state.value, run.state.value)?
+    let .Some(t) = Flow.transition(c.transition_id) else { fail Rejected { why: .InvalidTransition } }
+    validate(c, t, incident)?
+    let reviewed: Option<i64> = if t.id == "close_incident" { .Some(reviewed_postmortem(incident)?) } else { .None }
+    let (incident_state, run_state) = reduce(c, t, incident.state.value, run.state.value, m)?
+    let decision = DecisionDraft {
+        decision_id: m.id("dec")?,
+        document: decision_document(c, t, m.now, incident.state.value, reviewed),
+        decided_at: m.now,
+        turn_id: c.turn_id.clone(),
+    }
+    let events: Vec<EventDraft> = [EventDraft {
+        event_id: m.id("evt")?,
+        kind: "state_change",
+        payload: sre.doc.object([
+            ("workflow_id", sre.doc.text(WORKFLOW_ID)), ("workflow_version", sre.doc.text(WORKFLOW_VERSION)),
+            ("transition_id", sre.doc.text(t.id)), ("from", sre.doc.text(t.source)), ("to", sre.doc.text(t.target)),
+            ("incident_state", incident_state.clone()), ("run_state", run_state.clone()),
+            ("decision_id", sre.doc.text(decision.decision_id)),
+        ]),
+        occurred_at: m.now,
+        turn_id: c.turn_id.clone(),
+    }]
+    for extra in c.extra_events {
+        let e = extra.clone()
+        sre.doc.set(mut e.payload, "decision_id", .Str(decision.decision_id.clone()))
+        events.push(e)
+    }
+    let next = run.version + 1
+    let snapshot_id: Option<str> = if next % SNAPSHOT_EVERY == 0 || latest_snapshot(run.run_id)? is .None { .Some(m.id("snap")?) } else { .None }
+    if c.dispatch_id is .Some(id) { require_pending_dispatch(run.run_id, id)? }
+    commit_transition(Commitment {
+        command_id: c.command_id.clone(), payload_sha256: payload_sha256.clone(), incident: incident.clone(), run: run.clone(),
+        incident_state, run_state, decision, events, snapshot_id, turns: c.turns.clone(),
+    })?
+}
+
+priv fn validate(c: Command, t: Transition, incident: Incident) fails { Rejected } {
+    let state = incident.state.value
+    if sre.doc.str_at(state, "state") != .Some(t.source.clone()) || !t.actors.contains(c.actor) { fail Rejected { why: .InvalidTransition } }
+    match c.actor_reference {
+        .Some(who) => if !sre.vocabulary.is_identifier(who.principal_id) { fail Rejected { why: .Precondition } }
+        // People always sign, and a system declaration names the system that declared.
+        .None => if c.actor == "human" || (t.id == "triage_declare" && c.actor == "system") { fail Rejected { why: .Precondition } }
+    }
+    if c.expected_version is .Some(v) && v != incident.version { fail Rejected { why: .Stale } }
+    if t.requires_approval && (c.actor != "human" || !c.approval) { fail Rejected { why: .ApprovalRequired } }
+    if c.approval && !t.requires_approval { fail Rejected { why: .Precondition } }
+    if (t.requires_approval || t.id == "reject_mitigation") && c.expected_version is .None { fail Rejected { why: .MissingVersion } }
+    if t.outcomes.len() > 0 {
+        match c.outcome {
+            .None => if t.outcomes.len() != 1 { fail Rejected { why: .Precondition } }
+            .Some(o) => if !t.outcomes.contains(o) { fail Rejected { why: .Precondition } }
+        }
+    }
+    preconditions(c, t, state)?
+}
+
+/// `prefix_` and up to sixty lowercase letters, digits, `_` or `-`.
+priv fn is_artifact(v: Option<str>, prefix: str) -> bool {
+    let .Some(id) = v else { return false }
+    let head = "${prefix}_"
+    id.starts_with(head) && id.len() > head.len() && id.len() <= head.len() + 60
+        && sre.vocabulary.all(id, { b => (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' })
+}
+
+/// Nonblank text of at most 2000 characters.
+priv fn is_impact(v: std.json.Value) -> bool {
+    let .Some(s) = sre.doc.str_at(v, "impact") else { return false }
+    !s.trim().is_empty() && sre.json.sized(s, 1, 2000)
+}
+
+priv fn preconditions(c: Command, t: Transition, state: std.json.Value) fails { Rejected } {
+    let inputs = c.inputs
+    let strategy = sre.doc.object_at(state, "mitigation_strategy")
+    let holds = match t.id {
+        "triage_link" => sre.doc.truthy(inputs, "target_incident_id")
+        "triage_declare" => sre.doc.truthy(inputs, "severity") && is_impact(inputs)
+        // A retry opens a new run: the step budget belongs to the agent's run.
+        "continue_investigation" => sre.doc.truthy(inputs, "human_retry") || sre.doc.truthy(inputs, "retry")
+            || (sre.doc.int_at(inputs, "remaining_step_budget") ?? 0) >= 1
+        "propose_mitigation" => {
+            let proposed = sre.doc.object_at(sre.doc.object_at(inputs, "incident_patch"), "mitigation_strategy")
+            sre.doc.items_at(state, "hypotheses").any({ h => sre.doc.truthy(h, "supporting_evidence") }) && sre.doc.truthy(state, "evidence")
+                && sre.doc.str_at(proposed, "approval_status") == .Some("pending") && is_artifact(sre.doc.str_at(proposed, "mitigation_id"), "mit")
+        }
+        "apply_mitigation" | "reject_mitigation" => is_artifact(sre.doc.str_at(strategy, "mitigation_id"), "mit")
+        "verification_failed" | "verification_passed" => sre.doc.truthy(state, "evidence") && sre.doc.truthy(strategy, "verification_check")
+        "close_incident" => is_artifact(sre.doc.str_at(sre.doc.object_at(state, "postmortem"), "postmortem_id"), "pm")
+        _ => true
+    }
+    if !holds { fail Rejected { why: .Precondition } }
+}
+
+/// The id in the state is a reservation, not proof: the durable artifact must carry an approving
+/// review of its current version. The row lock makes an edit landing during the close wait.
+priv fn reviewed_postmortem(incident: Incident) -> i64 needs { sql.Db } fails { sql.Error, Rejected } {
+    let .Some(p) = get_postmortem(incident.incident_id, true)? else { fail Rejected { why: .Precondition } }
+    if sre.doc.str_at(sre.doc.object_at(incident.state.value, "postmortem"), "postmortem_id") != .Some(p.postmortem_id.clone()) || !p.approved() { fail Rejected { why: .Precondition } }
+    p.version
+}
+
+priv fn patchable(transition: str) -> Vec<str> {
+    match transition {
+        "continue_investigation" => ["impact", "hypotheses", "evidence"]
+        "propose_mitigation" => ["mitigation_strategy", "evidence"]
+        "verification_failed" | "verification_passed" => ["evidence"]
+        "start_postmortem" => ["postmortem"]
+        _ => []
+    }
+}
+
+pub fn is_declared(state: str) -> bool {
+    match state {
+        "active" | "investigating" | "mitigating" | "verifying" | "resolved" | "postmortem" | "closed" => true
+        _ => false
+    }
+}
+
+/// The run fields of a run that ended without a terminal workflow state. The incident keeps its
+/// state; only a new run investigates it again.
+pub fn termination(reason: str, now: sre.time.Ts) -> std.json.Value {
+    sre.doc.object([
+        ("status", sre.doc.text(if reason == "completed" { "completed" } else { "terminated" })),
+        ("pending_command", .Null),
+        ("terminated_reason", sre.doc.text(reason)),
+        ("updated_at", sre.doc.text(now.isoformat())),
+    ])
+}
+
+priv fn reduce(c: Command, t: Transition, before: std.json.Value, run_before: std.json.Value, m: Minting) -> (std.json.Value, std.json.Value)
+    needs { Flow, std.sys.Random } fails { sql.Error, Rejected } {
+    let state = before.clone()
+    let patch = sre.doc.get(c.inputs, "incident_patch") ?? std.json.object().finish()
+    if !sre.doc.is_object(patch) { fail Rejected { why: .Precondition } }
+    let allowed = patchable(t.id)
+    for key in sre.doc.keys(patch) { if !allowed.contains(key) { fail Rejected { why: .Precondition } } }
+    sre.doc.merge(mut state, patch)
+    if t.id == "start_postmortem" && !sre.doc.truthy(state, "postmortem") {
+        // Every path into `postmortem` leaves the id that closing reads.
+        sre.doc.set(mut state, "postmortem", sre.doc.object([("postmortem_id", sre.doc.text(m.id("pm")?))]))
+    }
+    sre.doc.set(mut state, "state", sre.doc.text(t.target))
+    sre.doc.set(mut state, "updated_at", sre.doc.text(m.now.isoformat()))
+    if is_declared(t.target) {
+        sre.doc.set(mut state, "incident_id", sre.doc.text(c.incident_id))
+        sre.doc.set(mut state, "linked_incident_id", .Null)
+    } else {
+        sre.doc.set(mut state, "incident_id", .Null)
+        if t.target != "linked" { sre.doc.set(mut state, "linked_incident_id", .Null) }
+    }
+    if t.id == "triage_link" { sre.doc.set(mut state, "linked_incident_id", sre.doc.get(c.inputs, "target_incident_id") ?? .Null) }
+    if t.id == "triage_declare" {
+        sre.doc.set(mut state, "severity", sre.doc.get(c.inputs, "severity") ?? .Null)
+        sre.doc.set(mut state, "impact", sre.doc.get(c.inputs, "impact") ?? .Null)
+    }
+    if t.id == "open_triage" || t.id.starts_with("triage_") {
+        let alert = sre.doc.object_at(state, "alert")
+        sre.doc.set(mut alert, "status", sre.doc.text(match t.id { "triage_dismiss" => "dismissed", "triage_link" => "linked", _ => "triaged" }))
+        sre.doc.set(mut state, "alert", alert)
+    }
+    if t.id == "apply_mitigation" || t.id == "reject_mitigation" { review_mitigation(mut state, c, t, m)? }
+    if is_declared(t.target) && (!sre.doc.truthy(state, "incident_id") || !sre.doc.truthy(state, "severity")) { fail Rejected { why: .Precondition } }
+    if t.target == "linked" && !sre.doc.truthy(state, "linked_incident_id") { fail Rejected { why: .Precondition } }
+    if t.target == "closed" && !sre.doc.truthy(state, "postmortem") { fail Rejected { why: .Precondition } }
+
+    let run = run_before.clone()
+    sre.doc.set(mut run, "current_state", sre.doc.text(t.target))
+    sre.doc.set(mut run, "updated_at", sre.doc.text(m.now.isoformat()))
+    let fields = if Flow.is_terminal(t.target) {
+        sre.doc.object([("status", sre.doc.text("completed")), ("pending_command", .Null), ("terminated_reason", sre.doc.text("completed"))])
+    } else if t.target == "mitigating" {
+        sre.doc.object([("status", sre.doc.text("awaiting_human")), ("pending_command", sre.doc.text("approve_mitigation"))])
+    } else if t.id == "reject_mitigation" || t.id == "verification_failed" {
+        // A run a person sends back has no agent working on it: the next investigation is a new run.
+        termination("needs_human", m.now)
+    } else {
+        sre.doc.object([("status", sre.doc.text("running")), ("pending_command", .Null), ("terminated_reason", .Null)])
+    }
+    sre.doc.merge(mut run, fields)
+    (state, run)
+}
+
+/// Marks the strategy with the human gate's answer, and lists it where the incident shows its
+/// approvals.
+priv fn review_mitigation(mut state: std.json.Value, c: Command, t: Transition, m: Minting)
+    needs { std.sys.Random } fails { sql.Error } {
+    let strategy = sre.doc.object_at(state, "mitigation_strategy")
+    let outcome = c.outcome ?? t.outcomes[0].clone()
+    sre.doc.set(mut strategy, "approval_status", sre.doc.text(match outcome { "approve" => "approved", "reject" => "rejected", _ => "changes_requested" }))
+    if outcome == "approve" && c.execution is .Some(receipt) {
+        sre.doc.set(mut strategy, "execution_mode", sre.doc.text("executed"))
+        sre.doc.set(mut strategy, "execution", receipt)
+    }
+    sre.doc.set(mut state, "mitigation_strategy", strategy)
+    if outcome == "approve" || outcome == "reject" {
+        let approvals = sre.doc.items_at(state, "approvals")
+        approvals.push(sre.doc.object([
+            ("approval_id", sre.doc.text(m.id("apr")?)),
+            ("subject_id", sre.doc.get(strategy, "mitigation_id") ?? .Null),
+            ("granted", sre.doc.flag(outcome == "approve")),
+            ("comment", sre.doc.get(c.inputs, "comment") ?? .Null),
+            ("actor", sre.doc.text("human")),
+            ("decided_at", sre.doc.text(m.now.isoformat())),
+        ]))
+        sre.doc.set(mut state, "approvals", sre.doc.list(approvals))
+    }
+}
+
+priv fn decision_document(c: Command, t: Transition, now: sre.time.Ts, state: std.json.Value, postmortem_version: Option<i64>) -> std.json.Value {
+    let who = actor_document(c.actor_reference)
+    let approval: std.json.Value = .Null
+    if c.approval {
+        approval = sre.doc.object([
+            ("approved", .Bool(true)), ("actor_reference", who.clone()), ("recorded_at", sre.doc.text(now.isoformat())),
+            ("reviewed_incident_version", if c.expected_version is .Some(v) { sre.doc.int(v) } else { .Null }),
+        ])
+        if t.id == "apply_mitigation" {
+            sre.doc.set(mut approval, "mitigation_id", sre.doc.get(sre.doc.object_at(state, "mitigation_strategy"), "mitigation_id") ?? .Null)
+        } else if t.id == "close_incident" {
+            sre.doc.set(mut approval, "postmortem_id", sre.doc.get(sre.doc.object_at(state, "postmortem"), "postmortem_id") ?? .Null)
+            sre.doc.set(mut approval, "postmortem_version", if postmortem_version is .Some(v) { sre.doc.int(v) } else { .Null })
+        }
+    }
+    let outcome: Option<str> = if c.outcome is .Some(_) { c.outcome.clone() } else { t.outcomes.get_cloned(0) }
+    let o = std.json.object()
+    // Where a human decided, when not the console or the API.
+    if sre.doc.truthy(c.inputs, "channel") { o.push("channel", sre.doc.get(c.inputs, "channel") ?? .Null) }
+    o.push("workflow_id", sre.doc.text(WORKFLOW_ID))
+    o.push("workflow_version", sre.doc.text(WORKFLOW_VERSION))
+    o.push("transition_id", sre.doc.text(t.id))
+    o.push("decision_point", sre.doc.opt(t.decision_point))
+    o.push("outcome", sre.doc.opt(outcome))
+    o.push("actor", sre.doc.text(c.actor))
+    o.push("actor_reference", who)
+    o.push("approval", approval)
+    o.push("reason", sre.doc.text("accepted named transition ${t.source} -> ${t.target}"))
+    o.push("comment", sre.doc.get(c.inputs, "comment") ?? .Null)
+    o.push("decided_at", sre.doc.text(now.isoformat()))
+    o.finish()
+}
+
+/// An approval refused before any transition, told in the run's timeline. The incident, the run
+/// and their versions stay as they were.
+pub fn record_refusal(incident_id: str, run_id: str, who: Actor, code: str, request_id: str, denial: bool)
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Rejected } {
+    let now = sre.time.now()
+    let decision = DecisionDraft {
+        decision_id: mint("dec")?,
+        document: sre.doc.object([
+            ("actor", sre.doc.text("human")), ("actor_reference", actor_document(.Some(who.clone()))), ("decision_point", sre.doc.text("mitigation_approval")),
+            ("reason", sre.doc.text("approval not applied: $code")), ("decided_at", sre.doc.text(now.isoformat())),
+        ]),
+        decided_at: now,
+    }
+    let event = EventDraft {
+        event_id: mint("evt")?,
+        kind: if denial { "denial" } else { "human_command" },
+        payload: sre.doc.object([
+            ("refused_command", sre.doc.text("approve_mitigation")), ("reason_code", sre.doc.text(code)),
+            ("request_id", sre.doc.text(request_id)), ("state", sre.doc.text("mitigating")),
+        ]),
+        occurred_at: now,
+    }
+    record_events(incident_id, run_id, decision, [event])?
+}
+
+/// The receipts of a run's dispatches, oldest first.
+pub fn receipts(run_id: str) -> Vec<std.json.Value> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT payload FROM incident.run_events WHERE run_id = $run_id AND kind = 'dispatch_receipt' ORDER BY sequence".query_as<PayloadRow>()?
+    let out: Vec<std.json.Value> = []
+    for r in rows {
+        if sre.doc.get(r.payload.value, "dispatch_receipt") is .Some(receipt) && sre.doc.is_object(receipt) { out.push(receipt) }
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct PayloadRow { payload: Json }
+
+pub fn receipt_is(r: std.json.Value, dispatch: str, phase: str) -> bool {
+    if sre.doc.str_at(r, "dispatch_id") != .Some(dispatch.clone()) || sre.doc.str_at(r, "phase") != .Some(phase.clone()) { return false }
+    let status = sre.doc.str_at(r, "status") ?? ""
+    if phase == "intent" { status == "pending" } else { status == "success" || status == "confirmed_failure" || status == "unknown" }
+}
+
+/// A dispatch may move its run once: after its intent and before its outcome.
+priv fn require_pending_dispatch(run_id: str, dispatch: str) needs { sql.Db } fails { sql.Error, Rejected } {
+    if dispatch != run_id && dispatch != "$run_id-verify" { fail Rejected { why: .Stale } }
+    lock_run_sequence(run_id)?
+    let known = receipts(run_id)?
+    if known.any({ r => receipt_is(r, dispatch, "outcome") }) || !known.any({ r => receipt_is(r, dispatch, "intent") }) { fail Rejected { why: .Stale } }
+}

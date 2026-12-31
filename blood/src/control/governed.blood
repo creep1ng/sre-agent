@@ -1,0 +1,170 @@
+/// The control plane on the gate: its wording, its registry of operations and its audit event.
+namespace sre.control
+
+pub const RESOURCE_TYPE: str = "administrative_control"
+
+/// One control route: the audit operation it records and the scope it asks for.
+pub struct Operation {
+    pub name: str
+    pub action: str
+    pub resource_id: str
+    /// The audit reason of its successes.
+    pub reason: Option<str> = .None
+    /// Whether an unauthenticated caller is challenged, and a denial reads as missing.
+    pub challenged: bool = false
+    pub hidden: bool = false
+}
+
+pub fn invalid() -> sre.gate.Refused { sre.gate.refusal(422, "validation_error", "The request is invalid.").at("validation").stop() }
+pub fn not_found() -> sre.gate.Refused { sre.gate.refusal(404, "resource_not_found", "The requested resource was not found.").stop() }
+pub fn idempotency_conflict() -> sre.gate.Refused {
+    sre.gate.refusal(409, "idempotency_conflict", "The Idempotency-Key was already used with another payload.").stop()
+}
+pub fn status_conflict() -> sre.gate.Refused {
+    sre.gate.refusal(409, "status_conflict", "The status was changed by another request.").stop()
+}
+
+priv fn refusals(op: Operation) -> sre.gate.Refusals {
+    let denied = if op.hidden { not_found().why } else {
+        sre.gate.refusal(403, "resource_unavailable", "Resource unavailable.").at("authorization")
+    }
+    let unauthenticated = sre.gate.unauthenticated()
+    unauthenticated.challenge = op.challenged
+    sre.gate.Refusals { denied, unauthenticated, audit_unavailable: sre.gate.audit_unavailable() }
+}
+
+/// The audit reason of each control error code; any other code is its own reason.
+priv fn reason_of(code: str) -> str {
+    match code {
+        "validation_error" | "invalid_idempotency_key" | "credential_inactive" => "contract_validation_failed"
+        "idempotency_conflict" | "grant_conflict" | "grant_id_conflict" => "status_conflict"
+        "rotation_failed" | "credential_issuance_failed" => "upstream_failed"
+        "resource_unavailable" => "no_matching_grant"
+        "policy_unavailable" => "upstream_unavailable"
+        _ => code.clone()
+    }
+}
+
+pub fn admit(mut c: sre.gate.Call, req: http.Request, op: Operation) -> sre.gate.Admitted
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    c.admit(req, sre.gate.scope(op.action, RESOURCE_TYPE, op.resource_id), refusals(op))?
+}
+
+/// The request's Idempotency-Key, or the refusal of a missing or malformed one.
+pub fn idempotency_key(req: http.Request) -> str fails { sre.gate.Refused } {
+    let key = req.header("idempotency-key") ?? ""
+    if !sre.vocabulary.is_idempotency_key(key) {
+        fail sre.gate.refusal(400, "invalid_idempotency_key", "The Idempotency-Key header is missing or invalid.").at("validation").stop()
+    }
+    key
+}
+
+/// The body as JSON; one that cannot be read is invalid.
+pub fn body(req: http.Request) -> std.json.Value fails { sre.gate.Refused } {
+    sre.json.parse(req.body_bytes()) ?? fail invalid()
+}
+
+/// A path parameter that must be an identifier.
+pub fn identifier(req: http.Request, at: u64) -> str fails { sre.gate.Refused } {
+    let id = sre.wire.param(req, at)
+    if !sre.vocabulary.is_identifier(id) { fail invalid() }
+    id
+}
+
+/// The query's parameters, the last value of a repeated one; any name not in `known` is invalid.
+pub fn query(req: http.Request, known: [str]) -> Map<str, str> fails { sre.gate.Refused } {
+    let out: Map<str, str> = []
+    for (name, value) in sre.wire.query_pairs(req) {
+        if !sre.json.one_of(name, known) { fail invalid() }
+        out.insert(name.clone(), value.clone())
+    }
+    out
+}
+
+/// A list's `limit`: 1 to 100, digits only, 100 when absent.
+pub fn page_limit(q: Map<str, str>) -> i64 fails { sre.gate.Refused } {
+    let .Some(text) = q.lookup("limit") else { return 100 }
+    if text.len() == 0 || !sre.vocabulary.all(text, { c => c >= '0' && c <= '9' }) { fail invalid() }
+    let n = std.num.parse_i64(text) catch { _ => fail invalid() }
+    if n < 1 || n > 100 { fail invalid() }
+    n
+}
+
+/// The control audit event of a request. Subject evidence only once the caller was authorized.
+priv fn event(c: sre.gate.Call, op: Operation, stage: str, end: sre.gate.Ended, reason: Option<str>) -> sre.gate.Event
+    needs { sre.Runtime, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let subject = (stage == "authorization" || stage == "response") && c.decision is .Some(_)
+    let e = sre.gate.Event {
+        event_id: sre.gate.new_id()?,
+        occurred_at: sre.time.now(),
+        operation: op.name.clone(),
+        action: op.action.clone(),
+        stage: if subject { "authorization" } else { "audit" },
+        outcome: if end.status < 400 { "success" } else { "error" },
+        reason: match reason { .Some(code) => .Some(reason_of(code)), .None => .None },
+        status: end.status,
+        retryable: end.status == 500 || end.status == 503 || end.status == 504,
+        latency_ms: end.latency_ms,
+        correlation: sre.gate.correlation(c.request_id, []),
+    }
+    if !subject { return e }
+    if c.caller is .Some(caller) { e.identity = sre.gate.identity_json(caller) }
+    e.resource = sre.gate.resource_json(RESOURCE_TYPE, "$RESOURCE_TYPE/${op.resource_id}")
+    if c.decision is .Some(decision) {
+        e.policy_decision = sre.gate.decision_json(decision)
+        if decision is .Deny(cause) {
+            e.outcome = "denied"
+            e.reason = .Some("no_matching_grant")
+            if end.status == 403 || end.status == 404 { e.denial = .Some(cause.name()) }
+        }
+    }
+    e
+}
+
+/// Writes the request's audit inside the mutation's transaction, so both commit or neither does.
+pub fn record(mut c: sre.gate.Call, op: Operation, status: u16, code: Option<str> = .None)
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused } {
+    // A failed write is answered as `audit_unavailable` and not audited again.
+    c.settled = .Some(503)
+    let reason = if code is .Some(_) { code.clone() } else { op.reason.clone() }
+    try {
+        let end = sre.gate.Ended { status, code: .None, latency_ms: c.latency_ms() }
+        sre.gate.append(event(c, op, "authorization", end, reason)?)?
+    } catch { _ => fail sre.gate.audit_unavailable().stop() }
+    c.settled = .Some(status)
+}
+
+/// Ends a control request: audits it, unless its transaction did, and gives the answer.
+pub fn finish(mut c: sre.gate.Call, op: Operation, move outcome: Result<http.Response, sre.gate.Refusal>) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } {
+    let (answer, end) = c.end(move outcome)
+    if c.settled is .Some(status) && status == end.status { return answer }
+    let reason: Option<str> = match end.code {
+        .Some(code) => .Some(code.clone())
+        .None => if c.reason is .Some(_) { c.reason.clone() } else { op.reason.clone() }
+    }
+    try {
+        sre.gate.append(event(c, op, c.stage, end, reason)?)?
+        answer
+    } catch { _ => sre.gate.audit_unavailable().response(c.request_id) }
+}
+
+/// The canonical JSON answer the replayable routes give.
+pub fn canonical(status: u16, payload: std.json.Value) -> http.Response {
+    http.Response.text(status, sre.json.canonical(payload)).with_content_type("application/json")
+}
+
+/// What a keyed creation answers: the row it made, or what an earlier use of the key answered.
+pub struct Made { pub status: u16, pub payload: std.json.Value, pub replayed: bool = false }
+
+/// The canonical answer of a creation. A replay is not audited again.
+priv fn made_response(mut c: sre.gate.Call, m: Made) -> http.Response {
+    if m.replayed { c.settled = .Some(m.status) }
+    canonical(m.status, m.payload)
+}
+
+/// The answer an earlier use of the key got, read back as the `T` it was stored as.
+priv fn stored<T: std.Json>(r: sre.gate.Replay) -> Made fails { sre.gate.KeyConflict } {
+    let kept = std.json.decode<T>(std.json.encode(r.payload)) catch { _ => fail sre.gate.KeyConflict {} }
+    Made { status: r.status, payload: sre.json.tree(kept), replayed: true }
+}

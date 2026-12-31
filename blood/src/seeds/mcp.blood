@@ -1,0 +1,98 @@
+/// The demo's MCP server, its two tools, their catalog entries and who may use them.
+namespace sre.seeds
+
+priv const SERVER: str = "grafana-mcp"
+priv const OWNER: str = "mcp-platform"
+
+@derive(sql.Row, Eq)
+priv struct Owned {
+    id: str
+    owner_id: str
+    contract_version: str
+    status: str
+    /// The server's endpoint, or the name a tool has on its server.
+    target: str
+    server_id: str
+    display_name: str
+    visibility: str
+    description: str
+    tags: str
+    created_at: sre.time.Ts
+    updated_at: sre.time.Ts
+}
+
+priv fn owned(id: str, target: str, name: str, description: str, tags: str) -> Owned {
+    Owned {
+        id: id.clone(),
+        owner_id: OWNER,
+        contract_version: "1.0.0",
+        status: "active",
+        target: target.clone(),
+        server_id: SERVER,
+        display_name: name.clone(),
+        visibility: "private",
+        description: description.clone(),
+        tags: tags.clone(),
+        created_at: SEED_TIME,
+        updated_at: SEED_TIME,
+    }
+}
+
+/// Converges the owner rows, their catalog projection and the direct grants; true when anything
+/// was created.
+priv fn seed_mcp() -> bool
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Stopped, sql.Error } {
+    sql.tx { mut tx => provide { sql.InTx(tx.id()) } { converge_mcp()? } }?
+}
+
+priv fn converge_mcp() -> bool
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Stopped, sql.Error } {
+    for id in ["demo-human", "restricted-harness"] {
+        if find_principal(id)? is .None { fail conflict("missing_principal:$id") }
+    }
+    let created = false
+    let server = owned(SERVER, "http://grafana-mcp:8000/mcp", "Grafana MCP", "Governed Grafana read-only MCP.", r#"["grafana", "mcp"]"#)
+    let there = sql"SELECT server_id AS id, owner_id, contract_version, status, endpoint AS target, server_id, display_name, visibility, description, tags::text AS tags, created_at, updated_at FROM mcp_servers WHERE server_id = $SERVER".query_opt<Owned>()?
+    match there {
+        .Some(row) => demand(row == server, "mcp_server")?
+        .None => {
+            let _ = sql"INSERT INTO mcp_servers (server_id, owner_id, contract_version, status, endpoint, display_name, visibility, description, tags, created_at, updated_at) VALUES (${server.id}, ${server.owner_id}, ${server.contract_version}, ${server.status}, ${server.target}, ${server.display_name}, ${server.visibility}, ${server.description}, ${server.tags}, ${server.created_at}, ${server.updated_at})".exec()?
+            created = true
+        }
+    }
+    project("mcp_server", server, "mcp-owner/$SERVER")?
+    for tool in [
+        owned("query_prometheus", "query_prometheus", "Query Prometheus", "Read Prometheus metrics.", r#"["grafana", "prometheus"]"#),
+        owned("query_elasticsearch", "query_elasticsearch", "Query Elasticsearch", "Read Elasticsearch logs.", r#"["grafana", "elasticsearch"]"#),
+    ] {
+        let there = sql"SELECT tool_id AS id, owner_id, contract_version, status, upstream_name AS target, server_id, display_name, visibility, description, tags::text AS tags, created_at, updated_at FROM mcp_tools WHERE tool_id = ${tool.id}".query_opt<Owned>()?
+        match there {
+            .Some(row) => demand(row == tool, "mcp_tool:${tool.id}")?
+            .None => {
+                let _ = sql"INSERT INTO mcp_tools (tool_id, server_id, owner_id, contract_version, status, upstream_name, display_name, visibility, description, tags, created_at, updated_at) VALUES (${tool.id}, ${tool.server_id}, ${tool.owner_id}, ${tool.contract_version}, ${tool.status}, ${tool.target}, ${tool.display_name}, ${tool.visibility}, ${tool.description}, ${tool.tags}, ${tool.created_at}, ${tool.updated_at})".exec()?
+                created = true
+            }
+        }
+        project("mcp_tool", tool, "mcp-owner/$SERVER/${tool.id}")?
+    }
+    for g in [
+        mcp_grant("discovery", "mcp.discovery", "mcp_server", SERVER),
+        mcp_grant("query-prometheus", "mcp.invoke", "mcp_tool", "query_prometheus"),
+        mcp_grant("query-elasticsearch", "mcp.invoke", "mcp_tool", "query_elasticsearch"),
+    ] {
+        if find_grant(g.id)? is .None {
+            insert_grant(g, SEED_TIME)?
+            created = true
+        } else { check_grant(g, "mcp_grants:${g.id}")? }
+    }
+    created
+}
+
+priv fn mcp_grant(name: str, action: str, resource_type: str, resource: str) -> Grant {
+    Grant { id: "grant-demo-human-mcp-$name", principal: "demo-human", action: action.clone(), resource_type: resource_type.clone(), resource: resource.clone() }
+}
+
+/// The catalog entry is a projection of the owner row: written new, or brought back to it.
+priv fn project(resource_type: str, o: Owned, source_ref: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO resources (resource_type, resource_id, status, updated_at, owner_id, source, source_ref, display_name, visibility, description, tags) VALUES ($resource_type, ${o.id}, ${o.status}, ${o.updated_at}, ${o.owner_id}, 'mcp', $source_ref, ${o.display_name}, ${o.visibility}, ${o.description}, ${o.tags}) ON CONFLICT (resource_type, resource_id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at, owner_id = excluded.owner_id, source = excluded.source, source_ref = excluded.source_ref, display_name = excluded.display_name, visibility = excluded.visibility, description = excluded.description, tags = excluded.tags".exec()?
+}

@@ -1,0 +1,259 @@
+/// Alert triage: optimistic versions, replayable keys, and declarations that create the incident
+/// and start its investigation in one transaction.
+namespace sre.triage
+
+/// A triage command refused with this status and code.
+@derive(Eq, Show)
+pub struct Denied { pub status: u16, pub code: str }
+
+priv fn denied(status: u16, code: str) -> Denied { Denied { status, code: code.clone() } }
+
+pub struct Command {
+    pub alert_id: str
+    pub operation: str
+    pub expected_version: i64
+    pub reason: Option<str> = .None
+    pub severity: Option<str> = .None
+    pub impact: Option<str> = .None
+    pub alert_context: Option<std.json.Value> = .None
+    pub target: Option<str> = .None
+    pub key: str
+    /// The integration that decides for its operator, never the operator itself.
+    pub responsible_system: Option<str> = .None
+}
+
+pub struct Done {
+    /// The seven stored fields of the decision.
+    pub decision: std.json.Value
+    pub status: u16
+    pub incident_id: Option<str>
+    pub investigation_run_id: Option<str>
+}
+
+@derive(sql.Row)
+pub struct State {
+    pub alert_id: str
+    pub status: str
+    pub incident_id: Option<str>
+    pub expected_version: i64
+    pub reason: Option<str>
+    pub actor: str
+    pub decided_at: sre.time.Ts
+    pub decision_origin: str
+    pub responsible_system: Option<str>
+}
+
+pub fn get_state(alert_id: str) -> Option<State> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT alert_id, status, incident_id, expected_version, reason, actor, decided_at, decision_origin, responsible_system FROM alert_triage WHERE alert_id = $alert_id".query_opt<State>()?
+}
+
+/// The grant each operation needs.
+pub fn action_of(operation: str) -> Option<str> {
+    match operation {
+        "open_triage" => .Some("alert.triage")
+        "triage_dismiss" => .Some("alert.dismiss")
+        "triage_link" => .Some("alert.associate")
+        "triage_declare" => .Some("incident.declare")
+        _ => .None
+    }
+}
+
+pub const ELIGIBLE: [str; 4] = ["active", "investigating", "mitigating", "verifying"]
+
+pub fn is_severity(s: str) -> bool { sre.json.one_of(s, ["sev1", "sev2", "sev3", "sev4"]) }
+
+/// People may issue every operation, agents only dismiss and link.
+priv fn may_issue(p: sre.gate.Principal, operation: str) -> bool {
+    p.kind == "human" || operation == "triage_dismiss" || operation == "triage_link"
+}
+
+pub fn holds(p: sre.gate.Principal, action: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sre.gate.evaluate(p, sre.gate.scope(action, "incident_workflow", "incident-response"))?.allowed()
+}
+
+/// The rules of each operation's own fields, before any authorization.
+pub fn check(c: Command) fails { Denied } {
+    if action_of(c.operation) is .None || !sre.vocabulary.is_identifier(c.alert_id) || !sre.vocabulary.is_idempotency_key(c.key) { fail denied(400, "invalid_command") }
+    if (c.operation == "open_triage") == (c.reason is .Some(_)) || (c.reason is .Some(r) && !sre.json.sized(r, 1, 1000)) { fail denied(422, "invalid_reason") }
+    let severity = c.severity ?? ""
+    if c.operation == "triage_link" {
+        if !sre.vocabulary.is_identifier(c.target ?? "") { fail denied(422, "invalid_target") }
+        if c.severity is .Some(_) && !is_severity(severity) { fail denied(422, "invalid_severity") }
+    }
+    if c.operation == "triage_declare" {
+        if !is_severity(severity) { fail denied(422, "invalid_severity") }
+        let impact = c.impact ?? ""
+        if impact.trim().is_empty() || !sre.json.sized(impact, 1, 2000) { fail denied(422, "invalid_impact") }
+        if !valid_context(c.alert_context ?? .Null) { fail denied(422, "invalid_alert_context") }
+    } else if c.alert_context is .Some(_) { fail denied(422, "invalid_alert_context") }
+}
+
+priv fn valid_context(v: std.json.Value) -> bool {
+    if (try sre.json.closed(v, ["service", "summary", "observed_at", "source", "severity"])).is_err() { return false }
+    for (field, most) in [("service", 200u64), ("summary", 2000u64), ("source", 200u64)] {
+        let s = sre.doc.str_at(v, field) ?? ""
+        if s.trim().is_empty() || !sre.json.sized(s, 1, most) { return false }
+    }
+    let at = sre.doc.str_at(v, "observed_at") ?? ""
+    is_severity(sre.doc.str_at(v, "severity") ?? "") && at.len() >= 20 && at.byte(10) == 'T' && at.byte(16) == ':' && (at.ends_with("Z") || at.byte(at.len() - 3) == ':') && (try sre.time.parse(at)).is_ok()
+}
+
+priv fn digest(s: str) -> str { sre.json.sha256_text("sre-triage-v1\0$s") }
+
+/// Runs one checked command in its own transaction.
+pub fn run(p: sre.gate.Principal, c: Command) -> Done
+    needs { sql.Db, sre.incident.Flow, std.sys.Clock, std.sys.Random } fails { sql.Error, Denied } {
+    check(c)?
+    let key = digest(c.key)
+    try {
+        sql.tx { mut tx => provide { sql.InTx(tx.id()) } { decide(p, c, key)? } }?
+    } catch {
+        sre.gate.KeyConflict {} => fail denied(409, "idempotency_conflict")
+        // The key-derived identifiers are already committed: the first outcome is gone.
+        sql.Error.UniqueViolation => fail denied(409, "idempotency_conflict")
+        e => fail e
+    }
+}
+
+priv fn decide(p: sre.gate.Principal, c: Command, key: str) -> Done
+    needs { sql.Db, sre.incident.Flow, std.sys.Clock, std.sys.Random } fails { sql.Error, Denied, sre.gate.KeyConflict } {
+    let declares = c.operation == "triage_declare"
+    if !holds(p, action_of(c.operation) ?? "")? || (c.operation == "triage_link" && !holds(p, "run.read")?) { fail denied(403, "not_authorized") }
+    if !may_issue(p, c.operation) { fail denied(403, "operator_required") }
+    let manual = p.kind == "human" && c.responsible_system is .None
+    let system: Option<str> = if manual { .None } else if c.responsible_system is .Some(_) { c.responsible_system.clone() } else { .Some(p.principal_id.clone()) }
+    let payload = sre.doc.object([
+        ("alert_id", sre.doc.text(c.alert_id)), ("operation", sre.doc.text(c.operation)), ("expected_version", sre.doc.int(c.expected_version)),
+        ("reason", sre.doc.opt(c.reason)), ("severity", sre.doc.opt(c.severity)), ("impact", sre.doc.opt(c.impact)), ("target_incident_id", sre.doc.opt(c.target)),
+    ])
+    if c.alert_context is .Some(context) { sre.doc.set(mut payload, "alert_context", context) }
+    let bound = sre.gate.Binding {
+        scope: "triage:${c.alert_id}", key_digest: key.clone(), payload_sha256: digest(sre.json.canonical(payload)),
+        principal_id: p.principal_id.clone(), method: "POST", path: "/v1/alerts/${c.alert_id}/triage/commands", kind: "at_least_24h",
+        status: if declares { 201 } else { 200 }, resource_id: c.alert_id.clone(),
+    }
+    if bound.claim()? is .Some(replay) {
+        let stored = replay.payload.clone()
+        // Older records have no trustworthy provenance; it is never inferred from the actor.
+        if !sre.doc.has(stored, "decision_origin") { sre.doc.set(mut stored, "decision_origin", sre.doc.text("unknown")) }
+        if !sre.doc.has(stored, "responsible_system") { sre.doc.set(mut stored, "responsible_system", .Null) }
+        let incident_id = sre.doc.str_at(stored, "incident_id")
+        let run: Option<str> = if declares && incident_id is .Some(id) { started_run(id)? } else { .None }
+        return Done { decision: stored, status: replay.status, incident_id, investigation_run_id: run }
+    }
+    let current = get_state(c.alert_id)?
+    let version = if current is .Some(s) { s.expected_version } else { 1 }
+    if version != c.expected_version { fail denied(409, "stale_version") }
+    let status = if current is .Some(s) { s.status.clone() } else { "" }
+    if sre.json.one_of(status, ["dismissed", "linked", "declared"]) {
+        if declares && status == "declared" { fail denied(409, "already_declared") }
+        // A destination that became ineligible keeps its own error.
+        if c.operation == "triage_link" { eligible(c.target ?? "")? }
+        fail denied(409, "terminal_decision")
+    }
+    let incident_id: Option<str> = .None
+    let investigation: Option<str> = .None
+    if c.operation == "triage_link" {
+        eligible(c.target ?? "")?
+        incident_id = c.target.clone()
+    } else if declares {
+        let (id, run) = declare(p, c, key, system)?
+        incident_id = .Some(id)
+        investigation = run
+    }
+    let next = match c.operation { "open_triage" => "open", "triage_dismiss" => "dismissed", "triage_link" => "linked", _ => "declared" }
+    let actor = system ?? p.principal_id.clone()
+    let origin = if manual { "manual" } else { "external_automatic" }
+    let now = sre.time.now()
+    let written = if current is .None {
+        sql"INSERT INTO alert_triage (alert_id, status, incident_id, expected_version, reason, severity, actor, decided_at, decision_origin, responsible_system) VALUES (${c.alert_id}, $next, $incident_id, 1, ${c.reason}, ${c.severity}, $actor, $now, $origin, $system) ON CONFLICT DO NOTHING".exec()?
+    } else {
+        sql"UPDATE alert_triage SET status = $next, incident_id = $incident_id, expected_version = expected_version + 1, reason = ${c.reason}, severity = ${c.severity}, actor = $actor, decided_at = $now, decision_origin = $origin, responsible_system = $system WHERE alert_id = ${c.alert_id} AND expected_version = ${c.expected_version}".exec()?
+    }
+    if written != 1 { fail denied(409, "stale_version") }
+    let decision = sre.doc.object([
+        ("status", sre.doc.text(next)), ("incident_id", sre.doc.opt(incident_id)), ("expected_version", sre.doc.int(if current is .None { 1 } else { version + 1 })),
+        ("actor", sre.doc.text(actor)), ("decided_at", sre.doc.text(now.isoformat())), ("decision_origin", sre.doc.text(origin)), ("responsible_system", sre.doc.opt(system)),
+    ])
+    bound.remember(decision)?
+    Done { decision, status: if declares { 201 } else { 200 }, incident_id, investigation_run_id: investigation }
+}
+
+/// Locks the incident a link points to and refuses one that is no longer open.
+priv fn eligible(target: str) needs { sql.Db } fails { sql.Error, Denied } {
+    let state = sql"SELECT state->>'state' FROM incident.incidents WHERE incident_id = $target FOR UPDATE".scalar_opt<str>()?
+    let .Some(name) = state else { fail denied(404, "incident_not_found") }
+    if !sre.json.one_of(name, ELIGIBLE) { fail denied(409, "destination_ineligible") }
+}
+
+/// The run a declaration started, also on a replay.
+priv fn started_run(incident_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT result->'run'->>'run_id' FROM incident.transition_commits WHERE incident_id = $incident_id AND command_id = ${"auto-investigate:$incident_id"}".scalar_opt<str>()?
+}
+
+/// Creates the incident with identifiers derived from the key, declares it, and starts its
+/// investigation when the declarant may.
+priv fn declare(p: sre.gate.Principal, c: Command, key: str, system: Option<str>) -> (str, Option<str>)
+    needs { sql.Db, sre.incident.Flow, std.sys.Clock, std.sys.Random } fails { sql.Error, Denied } {
+    let now = sre.time.now()
+    let incident_id = "inc-${key[0..32]}"
+    let run_id = "run_${key[0..32]}"
+    let alert = sre.doc.object([("alert_id", sre.doc.text(c.alert_id))])
+    sre.doc.merge(mut alert, c.alert_context ?? .Null)
+    sre.incident.add_incident(incident_id, sre.doc.object([
+        ("workflow_id", sre.doc.text(sre.incident.WORKFLOW_ID)), ("workflow_version", sre.doc.text(sre.incident.WORKFLOW_VERSION)), ("state", sre.doc.text("triage")),
+        ("severity", .Null), ("impact", .Null), ("alert", alert), ("hypotheses", sre.doc.list([])), ("evidence", sre.doc.list([])),
+        ("mitigation_strategy", .Null), ("postmortem", .Null),
+    ]), now)?
+    let _ = sre.incident.add_run(run_id, incident_id, sre.doc.object([
+        ("workflow_version", sre.doc.text(sre.incident.WORKFLOW_VERSION)), ("current_state", sre.doc.text("triage")), ("status", sre.doc.text("running")), ("pending_command", .Null),
+    ]), now)?
+    // An automatic declaration is the system's, never the operator's.
+    let who = match system {
+        .Some(name) => sre.incident.Actor { principal_id: name.clone() }
+        .None => sre.incident.Actor { principal_id: p.principal_id.clone(), display_name: .Some(p.display_name.clone()) }
+    }
+    let actor = if system is .None { "human" } else { "system" }
+    let may_start = holds(p, "run.start")?
+    let blocked: Vec<sre.incident.EventDraft> = []
+    if !may_start {
+        blocked.push(sre.incident.EventDraft {
+            event_id: "evt_${digest("run-start-blocked:$key")[0..24]}",
+            kind: "run_start_blocked",
+            payload: sre.doc.object([("state", sre.doc.text("active")), ("reason_code", sre.doc.text("run_start_not_authorized")), ("request_id", .Null)]),
+            occurred_at: now,
+        })
+    }
+    try {
+        let _ = sre.incident.execute(sre.incident.Command {
+            command_id: "cmd-${key[0..32]}", incident_id: incident_id.clone(), run_id, transition_id: "triage_declare", actor: actor.clone(),
+            actor_reference: .Some(who.clone()), inputs: sre.doc.object([("severity", sre.doc.opt(c.severity)), ("impact", sre.doc.opt(c.impact))]), extra_events: blocked,
+        }, sre.incident.Minting { now, suffix: .Some(key[0..24].clone()) })?
+        if !may_start { return (incident_id, .None) }
+        // One microsecond later, so it is the incident's latest run when runs are ordered.
+        let started = sre.incident.start_run(sre.incident.RunStart {
+            command_id: "auto-investigate:$incident_id", incident_id: incident_id.clone(), objective: "investigate", actor: actor.clone(), actor_reference: .Some(who.clone()),
+        }, sre.incident.Minting { now: sre.time.Ts { micros: now.micros + 1 } })?
+        (incident_id, .Some(started.run.run_id.clone()))
+    } catch {
+        sre.incident.Rejected { why } => match why {
+            .Stale => fail denied(409, "stale_version")
+            .KeyConflict => fail denied(409, "idempotency_conflict")
+            _ => fail denied(422, "invalid_transition")
+        }
+        e => fail e
+    }
+}
+
+/// The commands this caller may send next, in workflow order. Advisory: every command is
+/// authorized again.
+pub fn allowed_actions(p: sre.gate.Principal, status: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    if sre.json.one_of(status, ["dismissed", "linked", "declared"]) { return out }
+    for operation in ["open_triage", "triage_dismiss", "triage_link", "triage_declare"] {
+        if !may_issue(p, operation) || !holds(p, action_of(operation) ?? "")? { continue }
+        if operation == "triage_link" && !holds(p, "run.read")? { continue }
+        out.push(operation.clone())
+    }
+    out
+}

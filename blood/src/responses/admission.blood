@@ -1,0 +1,176 @@
+/// Consumption limits, enforced before the provider is called: a request reserves the most it
+/// could use, and settles what it did use.
+namespace sre.responses
+
+/// What an admitted request may produce, and the reservation that holds its exposure.
+pub struct Admitted {
+    pub policy_version: i64
+    pub max_output_tokens: Option<i64> = .None
+    pub reservation_id: Option<str> = .None
+}
+
+/// A request over a limit, or one whose limits cannot be checked.
+pub struct NotAdmitted {
+    /// `None` when there is no policy to name.
+    pub policy_version: Option<i64>
+    pub reason: str
+    pub retryable: bool = false
+}
+
+@derive(sql.Row)
+priv struct Policy { version: i64, incident_token_limit: Option<i64>, monthly_usd_limit: Option<str> }
+
+/// A prompt has at most one token per UTF-8 byte, plus what a chat template adds around it.
+priv const MESSAGE_OVERHEAD_TOKENS: i64 = 64
+priv const MAX_PRICE_DIGITS: u64 = 128
+priv const MAX_PRICE_EXPONENT: i64 = 128
+priv const MAX_USD_SCALE: i64 = 36
+priv const MAX_USD_WHOLE_DIGITS: i64 = 20
+
+pub struct Request { pub request_id: str, pub incident_id: Option<str>, pub model: str, pub provider: str, pub input: str }
+
+/// Reserves the request's exposure. Admissions of one month run one at a time: the advisory lock
+/// is held while the catalog is read, so two requests cannot both spend the last of a limit.
+pub fn reserve(r: Request) -> Admitted
+    needs { sql.Db, http.Client, sre.Runtime, std.sys.Clock } fails { NotAdmitted, sql.Error } {
+    let now = sre.time.now()
+    sql.tx { mut tx =>
+        provide { sql.InTx(tx.id()) } { reserve_locked(r, now)? }
+    }?
+}
+
+priv fn reserve_locked(r: Request, now: sre.time.Ts) -> Admitted
+    needs { sql.Db, http.Client, sre.Runtime } fails { NotAdmitted, sql.Error } {
+    let (period, following) = month_of(now)
+    let _ = sql"SELECT pg_advisory_xact_lock(hashtext('consumption-month:' || ${period.isoformat()}))::text".scalar<str>()?
+    if r.incident_id is .Some(incident) {
+        let _ = sql"SELECT pg_advisory_xact_lock(hashtext('consumption-incident:' || $incident))::text".scalar<str>()?
+    }
+    let found = sql"SELECT version, incident_token_limit, monthly_usd_limit::text AS monthly_usd_limit FROM consumption_limit_policies WHERE policy_id = 1".query_opt<Policy>()?
+    let policy = found ?? fail NotAdmitted { policy_version: .None, reason: "policy_unavailable", retryable: true }
+    let refuse = NotAdmitted { policy_version: .Some(policy.version), reason: "consumption_bounds_unavailable" }
+    if policy.incident_token_limit is .None && policy.monthly_usd_limit is .None {
+        return Admitted { policy_version: policy.version }
+    }
+    // An active limit needs the endpoint's bounds: without them the request fails closed.
+    let endpoint = endpoint_bounds(r.model, r.provider) catch { CatalogUnavailable {} => fail refuse }
+    let incident_left = incident_remaining(r.incident_id, policy.incident_token_limit, period)?
+    let month_left = monthly_remaining(policy.monthly_usd_limit, period, following)?
+    if month_left is .Some(_) && (endpoint.prompt_price is .None || endpoint.completion_price is .None) { fail refuse }
+    let input_tokens = std.num.min(r.input.len().to_i64() + MESSAGE_OVERHEAD_TOKENS, endpoint.max_prompt_tokens)
+    let output_tokens = affordable(endpoint, input_tokens, incident_left, month_left)
+        ?? fail NotAdmitted { reason: exceeded(incident_left, month_left), ..refuse }
+    let token_exposure: Option<i64> = if policy.incident_token_limit is .Some(_) {
+        .Some(input_tokens.checked_add(output_tokens) catch { _ => fail sql.Error.Constraint })
+    } else { .None }
+    let usd_exposure: Option<str> = if month_left is .Some(_) { .Some(exposure(endpoint, input_tokens, output_tokens)?) } else { .None }
+    let _ = sql"INSERT INTO consumption_reservations (reservation_id, incident_id, period_start, policy_version, model, provider, token_exposure, usd_exposure, state, created_at) VALUES (${r.request_id}, ${r.incident_id}, $period, ${policy.version}, ${r.model}, ${r.provider}, $token_exposure, $usd_exposure::numeric, 'reserved', $now)".exec() catch {
+        // The caller names the incident; an unknown one cannot hold a reservation.
+        sql.Error.ForeignKeyViolation => fail NotAdmitted { reason: "resource_not_found", ..refuse }
+        e => fail e
+    }
+    Admitted { policy_version: policy.version, max_output_tokens: .Some(output_tokens), reservation_id: .Some(r.request_id.clone()) }
+}
+
+/// The first instants of the UTC month and of the next.
+priv fn month_of(now: sre.time.Ts) -> (sre.time.Ts, sre.time.Ts) {
+    let day = std.time.civil_from_days(std.i64.div_floor(now.micros, 86_400_000_000))
+    let first = now.micros - std.i64.rem_floor(now.micros, 86_400_000_000) - (day.day.to_i64() - 1) * 86_400_000_000
+    // Day 32 of any month is in the next one, before its last week.
+    let next = std.time.civil_from_days(std.i64.div_floor(first, 86_400_000_000) + 31)
+    (sre.time.Ts { micros: first }, sre.time.Ts { micros: first + (32 - next.day.to_i64()) * 86_400_000_000 })
+}
+
+/// A sum the database gives as text.
+priv fn sum(q: sql.Query) -> Dec needs { sql.Db } fails { sql.Error } { Dec.parse(q.scalar<str>()?) ?? fail sql.Error.Decode }
+
+/// The tokens the incident may still use this month; `None` without a limit or an incident.
+priv fn incident_remaining(incident_id: Option<str>, limit: Option<i64>, period: sre.time.Ts) -> Option<Dec>
+    needs { sql.Db } fails { sql.Error } {
+    let .Some(most) = limit else { return .None }
+    let .Some(incident) = incident_id else { return .None }
+    let settled = sum(sql"SELECT COALESCE(SUM(settled_tokens), 0)::text FROM consumption_reservations WHERE incident_id = $incident AND period_start = $period AND state = 'settled'")?
+    let held = sum(sql"SELECT COALESCE(SUM(token_exposure), 0)::text FROM consumption_reservations WHERE incident_id = $incident AND period_start = $period AND state = 'reserved'")?
+    .Some(Dec.from_int(most).sub(settled).sub(held))
+}
+
+/// The dollars the workspace may still spend this month, over every incident; `None` without a
+/// limit. What no reservation accounts for is taken from the audit of the month.
+priv fn monthly_remaining(limit: Option<str>, period: sre.time.Ts, following: sre.time.Ts) -> Option<Dec>
+    needs { sql.Db } fails { sql.Error } {
+    let .Some(text) = limit else { return .None }
+    let left = Dec.parse(text) ?? fail sql.Error.Decode
+    let audited = sum(sql"SELECT COALESCE(SUM((c->>'billed_usd')::numeric), 0)::text FROM (SELECT DISTINCT ON (correlation->>'request_id') consumption AS c FROM audit_events WHERE operation = 'responses.create' AND stage = 'response' AND outcome = 'success' AND occurred_at >= $period AND occurred_at < $following AND (consumption->>'availability') = 'complete' AND NOT EXISTS (SELECT 1 FROM consumption_reservations r WHERE r.reservation_id = audit_events.correlation->>'request_id' AND ((r.state = 'reserved' AND r.usd_exposure IS NOT NULL) OR (r.state = 'settled' AND r.settled_usd_cost IS NOT NULL))) ORDER BY correlation->>'request_id', occurred_at DESC) t")?
+    let settled = sum(sql"SELECT COALESCE(SUM(settled_usd_cost), 0)::text FROM consumption_reservations WHERE period_start = $period AND state = 'settled'")?
+    let held = sum(sql"SELECT COALESCE(SUM(usd_exposure), 0)::text FROM consumption_reservations WHERE period_start = $period AND state = 'reserved'")?
+    for spent in [audited, settled, held] { left = left.sub(spent).rounded() }
+    .Some(left)
+}
+
+/// The most output tokens every active limit allows, or `None` when it is not even one.
+priv fn affordable(e: Endpoint, input_tokens: i64, incident_left: Option<Dec>, month_left: Option<Dec>) -> Option<i64> {
+    let most = e.max_completion_tokens
+    // Providers check the prompt plus the output against the window.
+    if e.context_length is .Some(window) { most = std.num.min(most, window - input_tokens) }
+    if incident_left is .Some(left) {
+        if left.is_negative() { return .None }
+        let .Some(tokens) = left.to_int() else { return .None }
+        most = std.num.min(most, tokens - input_tokens)
+    }
+    if month_left is .Some(left) {
+        if left.is_negative() { return .None }
+        let .Some(prompt) = bounded(e.prompt_price) else { return .None }
+        let .Some(completion) = bounded(e.completion_price) else { return .None }
+        let .Some(fee) = bounded(e.request_price) else { return .None }
+        let after_input = left.sub(prompt.times(input_tokens).add(fee))
+        if after_input.is_negative() { return .None }
+        if !completion.is_zero() { most = std.num.min(most, after_input.fits(completion, e.max_completion_tokens)) }
+    }
+    if most > 0 { .Some(most) } else { .None }
+}
+
+/// A price short enough to compute with exactly.
+priv fn bounded(price: Option<Dec>) -> Option<Dec> {
+    match price {
+        .Some(p) if p.length() <= MAX_PRICE_DIGITS && p.exponent <= MAX_PRICE_EXPONENT && p.exponent >= 0 - MAX_PRICE_EXPONENT => .Some(p.clone())
+        _ => .None
+    }
+}
+
+/// Which limit a refused request met.
+priv fn exceeded(incident_left: Option<Dec>, month_left: Option<Dec>) -> str {
+    let month_spent = if month_left is .Some(left) { left.is_zero() || left.is_negative() } else { false }
+    if incident_left is .Some(_) && !month_spent { "incident_limit_exceeded" } else { "monthly_limit_exceeded" }
+}
+
+/// The most the request can cost, as `numeric(56,36)` holds it.
+priv fn exposure(e: Endpoint, input_tokens: i64, output_tokens: i64) -> str fails { sql.Error } {
+    let zero = Dec.zero()
+    let input = (e.prompt_price ?? zero.clone()).times(input_tokens)
+    let output = (e.completion_price ?? zero.clone()).times(output_tokens).rounded()
+    let total = input.add(e.request_price ?? zero).rounded().add(output).rounded()
+    let whole_digits = total.length().to_i64() + total.exponent
+    if total.exponent < 0 - MAX_USD_SCALE || (!total.is_zero() && whole_digits > MAX_USD_WHOLE_DIGITS) { fail sql.Error.Constraint }
+    total.text()
+}
+
+/// Replaces a reservation's exposure by what was used. An answer never fails for this: usage that
+/// is not exact, or cannot be written, stays reserved.
+pub fn settle(reservation_id: Option<str>, used: Consumption) needs { sql.Db } {
+    let .Some(id) = reservation_id else { return }
+    if used.availability != "complete" { return }
+    let _ = try sql"UPDATE consumption_reservations SET settled_tokens = ${used.total_tokens}, settled_usd_cost = ${used.billed_usd}::numeric, state = 'settled' WHERE reservation_id = $id AND state <> 'settled'".exec()
+}
+
+test "a month starts and ends on its first instants, UTC" {
+    let cases = [
+        ("2026-12-31T23:59:59.999999Z", "2026-12-01T00:00:00Z", "2027-01-01T00:00:00Z"),
+        ("2024-02-29T12:00:00Z", "2024-02-01T00:00:00Z", "2024-03-01T00:00:00Z"),
+        ("2027-01-01T00:00:00Z", "2027-01-01T00:00:00Z", "2027-02-01T00:00:00Z"),
+        ("2027-04-30T00:00:00Z", "2027-04-01T00:00:00Z", "2027-05-01T00:00:00Z"),
+    ]
+    for c in cases {
+        let (first, next) = month_of(sre.time.parse(c.0)?)
+        assert first.iso() == c.1 && next.iso() == c.2
+    }
+}

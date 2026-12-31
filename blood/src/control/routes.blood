@@ -1,0 +1,107 @@
+/// The control plane's routes (ids 100 to 199) and the one place that audits their answers.
+namespace sre.control
+
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let work = http.BodyPlan.Worker {}
+    b.add_with_plan(.Post, "/v1/principals", 100, work)?
+    b.add_with_plan(.Get, "/v1/principals", 101, work)?
+    b.add_with_plan(.Get, "/v1/principals/{id}", 102, work)?
+    b.add_with_plan(.Put, "/v1/principals/{id}/status", 103, work)?
+    b.add_with_plan(.Post, "/v1/principals/{id}/credentials", 104, work)?
+    b.add_with_plan(.Get, "/v1/principals/{id}/credentials", 105, work)?
+    b.add_with_plan(.Delete, "/v1/credentials/{id}", 106, work)?
+    b.add_with_plan(.Post, "/v1/credentials/{id}/rotation", 107, work)?
+    b.add_with_plan(.Post, "/v1/grants", 108, work)?
+    b.add_with_plan(.Get, "/v1/grants", 109, work)?
+    b.add_with_plan(.Delete, "/v1/grants/{id}", 110, work)?
+    b.add_with_plan(.Post, "/v1/model-aliases", 111, work)?
+    b.add_with_plan(.Get, "/v1/model-aliases", 112, work)?
+    b.add_with_plan(.Get, "/v1/model-aliases/{id}", 113, work)?
+    b.add_with_plan(.Put, "/v1/model-aliases/{id}/assignment", 114, work)?
+    b.add_with_plan(.Put, "/v1/model-aliases/{id}/status", 115, work)?
+    b.add_with_plan(.Post, "/v1/catalog/resources", 116, work)?
+    b.add_with_plan(.Get, "/v1/catalog/resources", 117, work)?
+    b.add_with_plan(.Get, "/v1/catalog/resources/{type}/{id}", 118, work)?
+    b.add_with_plan(.Post, "/v1/skills/versions", 119, work)?
+    b.add_with_plan(.Get, "/v1/skills/{skill_id}/{version}", 120, work)?
+    b.add_with_plan(.Get, "/v1/skills/{skill_id}/{version}/status", 121, work)?
+    b.add_with_plan(.Put, "/v1/skills/{skill_id}/{version}/status", 122, work)?
+    b.add_with_plan(.Post, "/v1/bok/collections/versions", 123, work)?
+    b.add_with_plan(.Get, "/v1/bok/collections/{collection_id}/versions/{version}", 124, work)?
+    b.add_with_plan(.Get, "/v1/consumption-limits", 125, work)?
+    b.add_with_plan(.Put, "/v1/consumption-limits", 126, work)?
+}
+
+/// The audited operation of a route.
+priv fn operation(route: u32) -> Operation {
+    match route {
+        100 => PRINCIPALS_CREATE
+        101 => PRINCIPALS_LIST
+        102 => PRINCIPALS_GET
+        103 => PRINCIPALS_STATUS
+        104 => CREDENTIALS_ISSUE
+        105 => CREDENTIALS_LIST
+        106 => CREDENTIALS_REVOKE
+        107 => CREDENTIALS_ROTATE
+        108 => GRANTS_CREATE
+        109 => GRANTS_LIST
+        110 => GRANTS_REVOKE
+        111 => ALIASES_CREATE
+        112 => ALIASES_LIST
+        113 => ALIASES_GET
+        114 => ALIASES_ASSIGNMENT
+        115 => ALIASES_STATUS
+        116 => CATALOG_CREATE
+        117 => CATALOG_LIST
+        118 => CATALOG_READ
+        119 => SKILLS_PUBLISH
+        120 => SKILLS_READ
+        121 => SKILLS_STATUS_READ
+        122 => SKILLS_STATUS
+        123 => BOK_PUBLISH
+        124 => BOK_READ
+        125 => LIMITS_GET
+        _ => LIMITS_REPLACE
+    }
+}
+
+pub fn answer(route: u32, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let request_id = sre.gate.new_id() catch { e => return sre.gate.internal_error(e) }
+    let call = sre.gate.Call.open(request_id)
+    let outcome: Result<http.Response, sre.gate.Refusal> = try {
+        .Ok(match route {
+            100 => create_principal(mut call, req)?
+            101 => list_principals(mut call, req)?
+            102 => get_principal(mut call, req)?
+            103 => replace_principal_status(mut call, req)?
+            104 => issue_credential(mut call, req)?
+            105 => list_credentials(mut call, req)?
+            106 => revoke_credential(mut call, req)?
+            107 => rotate_credential(mut call, req)?
+            108 => create_grant(mut call, req)?
+            109 => list_grants(mut call, req)?
+            110 => revoke_grant(mut call, req)?
+            111 => create_alias(mut call, req)?
+            112 => list_aliases(mut call, req)?
+            113 => get_alias(mut call, req)?
+            114 => replace_alias_assignment(mut call, req)?
+            115 => replace_alias_status(mut call, req)?
+            116 => create_entry(mut call, req)?
+            117 => list_entries(mut call, req)?
+            118 => get_entry(mut call, req)?
+            119 => publish_skill(mut call, req)?
+            120 => get_skill(mut call, req)?
+            121 => get_skill_status(mut call, req)?
+            122 => replace_skill_status(mut call, req)?
+            123 => publish_bok(mut call, req)?
+            124 => get_bok(mut call, req)?
+            125 => get_limits(mut call, req)?
+            _ => replace_limits(mut call, req)?
+        })
+    } catch {
+        sre.gate.Refused { why } => .Err(why)
+        e => return sre.gate.internal_error(e)
+    }
+    finish(mut call, operation(route), move outcome)
+}

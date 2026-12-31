@@ -1,0 +1,307 @@
+/// Audit events as metadata: who, what and how it ended, never content.
+namespace sre.evidence
+
+priv const FILTERS: [str; 10] = ["principal_id", "decision", "model_alias_id", "request_id", "incident_id", "run_id", "task_id", "trace_id", "from", "to"]
+/// This surface has no pages and no content: a caller who asks for them is told so.
+priv const FORBIDDEN: [str; 9] = ["cursor", "page", "offset", "continuation_token", "next", "content", "raw_content", "redacted_content", "include_content"]
+priv const CONTENT: [str; 4] = ["content", "raw_content", "redacted_content", "include_content"]
+priv const MAX_LIMIT: i64 = 100
+priv const COLUMNS: str = "event_id, occurred_at, operation, action, stage, outcome, reason_code, authorization_denial_cause, response_status, retryable, latency_ms, correlation, identity, resource, model_alias_ref, policy_decision, routing, consumption, untrusted_input, redaction, content_state, authoritative_acceptance, ordinary_result, exporter_result, correction_of_event_id"
+
+@derive(sql.Row)
+priv struct EventRow {
+    event_id: str
+    occurred_at: sre.time.Ts
+    operation: str
+    action: str
+    stage: str
+    outcome: str
+    reason_code: Option<str>
+    authorization_denial_cause: Option<str>
+    response_status: i64
+    retryable: bool
+    latency_ms: i64
+    correlation: str
+    identity: Option<str>
+    resource: Option<str>
+    model_alias_ref: Option<str>
+    policy_decision: Option<str>
+    routing: Option<str>
+    consumption: Option<str>
+    untrusted_input: Option<str>
+    redaction: str
+    content_state: str
+    authoritative_acceptance: str
+    ordinary_result: str
+    exporter_result: str
+    correction_of_event_id: Option<str>
+}
+
+pub fn invalid() -> sre.gate.Refused { sre.gate.refusal(422, "validation_error", "Request validation failed.").at("validation").stop() }
+pub fn unavailable() -> sre.gate.Refusal {
+    sre.gate.refusal(503, "audit_unavailable", "Audit storage is temporarily unavailable.").retry()
+}
+
+/// The query's parameters, the last value of a repeated one.
+priv fn parameters(req: http.Request) -> Map<str, str> {
+    let out: Map<str, str> = []
+    for (name, value) in sre.wire.query_pairs(req) { out.insert(name.clone(), value.clone()) }
+    out
+}
+
+/// The condition and the limit of a list. At least one filter must bound it, and identifiers are
+/// matched by their protected references: the log does not hold them.
+priv fn conditions(q: Map<str, str>) -> (sql.Query, i64) needs { sre.Runtime } fails { sre.json.Invalid } {
+    for name in FORBIDDEN { if q.contains(name) { fail sre.json.Invalid {} } }
+    let bounded = false
+    for name in FILTERS { if q.contains(name) { bounded = true } }
+    if !bounded { fail sre.json.Invalid {} }
+    let where_ = sql"TRUE"
+    if q.lookup("decision") is .Some(decision) {
+        if decision != "allow" && decision != "deny" { fail sre.json.Invalid {} }
+        where_ = sql"$where_ AND policy_decision->>'decision' = $decision"
+    }
+    if q.lookup("request_id") is .Some(id) {
+        let parsed = std.Uuid.parse(id) catch { _ => fail sre.json.Invalid {} }
+        where_ = sql"$where_ AND (correlation ->> 'request_id') = ${parsed.text()}"
+    }
+    if q.lookup("principal_id") is .Some(id) {
+        if !sre.vocabulary.is_identifier(id) { fail sre.json.Invalid {} }
+        where_ = sql"$where_ AND identity->'principal_ref'->>'digest' = ${sre.gate.reference("principal", id).digest}"
+    }
+    if q.lookup("model_alias_id") is .Some(id) { where_ = sql"$where_ AND model_alias_ref->>'digest' = ${digest("model_alias", id)?}" }
+    if q.lookup("incident_id") is .Some(id) { where_ = sql"$where_ AND ((correlation -> 'incident_ref') ->> 'digest') = ${digest("incident_id", id)?}" }
+    if q.lookup("run_id") is .Some(id) { where_ = sql"$where_ AND correlation->'run_ref'->>'digest' = ${digest("run_id", id)?}" }
+    if q.lookup("task_id") is .Some(id) { where_ = sql"$where_ AND correlation->'task_ref'->>'digest' = ${digest("task_id", id)?}" }
+    if q.lookup("trace_id") is .Some(id) { where_ = sql"$where_ AND correlation->'trace_ref'->>'digest' = ${digest("trace_id", id)?}" }
+    let start: Option<sre.time.Ts> = .None
+    if q.lookup("from") is .Some(text) {
+        let at = instant(text)?
+        start = .Some(at)
+        where_ = sql"$where_ AND occurred_at >= $at"
+    }
+    if q.lookup("to") is .Some(text) {
+        let end = instant(text)?
+        if start is .Some(at) && at >= end { fail sre.json.Invalid {} }
+        where_ = sql"$where_ AND occurred_at < $end"
+    }
+    let limit: i64 = MAX_LIMIT
+    if q.lookup("limit") is .Some(text) { limit = whole_number(text) ?? fail sre.json.Invalid {} }
+    if limit < 1 || limit > MAX_LIMIT { fail sre.json.Invalid {} }
+    (where_, limit)
+}
+
+priv fn digest(domain: str, value: str) -> str needs { sre.Runtime } fails { sre.json.Invalid } {
+    if value.is_empty() { fail sre.json.Invalid {} }
+    sre.gate.reference(domain, value).digest
+}
+
+/// `^\d{4}-\d\d-\d\d[Tt]HH:MM:SS(\.\d+)?([Zz]|[+-]HH:MM)$` on a real date, to the microsecond.
+priv fn instant(s: str) -> sre.time.Ts fails { sre.json.Invalid } {
+    let shape = "dddd-dd-ddTdd:dd:dd"
+    if s.len() < 20 { fail sre.json.Invalid {} }
+    for i in 0..s.len() { if s.byte(i) > 127 { fail sre.json.Invalid {} } }
+    for i in 0..shape.len() {
+        let c = s.byte(i)
+        let fits = match shape.byte(i) {
+            'd' => c >= '0' && c <= '9'
+            'T' => c == 'T' || c == 't'
+            other => c == other
+        }
+        if !fits { fail sre.json.Invalid {} }
+    }
+    if s[11..13].cmp("24") is .Equal | .Greater || s.byte(14) > '5' || s.byte(17) > '5' { fail sre.json.Invalid {} }
+    let at: u64 = 19
+    let fraction = ""
+    if s.byte(at) == '.' {
+        at += 1
+        while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' {
+            if fraction.len() < 6 { fraction.push(s[at..at + 1]) }
+            at += 1
+        }
+        if fraction.is_empty() { fail sre.json.Invalid {} }
+        fraction = ".$fraction"
+    }
+    let zone = s[at..].clone()
+    if zone == "z" { zone = "Z" }
+    if zone != "Z" {
+        let signed = zone.len() == 6 && (zone.byte(0) == '+' || zone.byte(0) == '-') && zone.byte(3) == ':'
+        if !signed || !digits(zone[1..3]) || !digits(zone[4..6]) || zone[1..3].cmp("24") is .Equal | .Greater || zone.byte(4) > '5' { fail sre.json.Invalid {} }
+    }
+    sre.time.parse("${s[0..10]}T${s[11..19]}$fraction$zone")?
+}
+
+priv fn digits(s: str) -> bool { sre.vocabulary.all(s, { c => c >= '0' && c <= '9' }) }
+
+/// Digits with an optional sign, surrounding space, and single underscores between them.
+priv fn whole_number(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.starts_with("+") || s.starts_with("-") {
+        if s.len() == 1 || s.byte(1) == '_' { return .None }
+    }
+    if s.starts_with("_") || s.ends_with("_") || s.contains("__") { return .None }
+    let plain = s.replace("_", "")
+    if plain.starts_with("+") { plain = plain[1..].clone() }
+    if plain.is_empty() || !digits(if plain.starts_with("-") { plain[1..].clone() } else { plain.clone() }) { return .None }
+    (try std.num.parse_i64(plain)).ok()
+}
+
+pub fn list_events(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    if req.body_bytes().len() > 0 { fail invalid() }
+    let (where_, limit) = conditions(parameters(req)) catch { _ => fail invalid() }
+    admit(mut c, req)?
+    let items: Vec<std.json.Value> = []
+    let truncated = false
+    try {
+        let rows = sql"SELECT ${sql.frag(COLUMNS)} FROM audit_events WHERE $where_ ORDER BY occurred_at DESC, event_id DESC LIMIT ${limit + 1}".query_as<EventRow>()?
+        truncated = rows.len().to_i64() > limit
+        rows.truncate(limit.to_u64())
+        for row in rows { items.push(metadata(row)?) }
+    } catch { _ => fail unavailable().stop() }
+    let o = std.json.object()
+    o.push("items", sre.json.tree(items))
+    o.push("limit", std.json.Value.from_i64(limit))
+    o.push("truncated", .Bool(truncated))
+    sre.wire.json(200, o.finish())
+}
+
+pub fn get_event(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let id = event_id(sre.wire.param(req, 0)) ?? fail invalid()
+    let q = parameters(req)
+    for name in CONTENT { if q.contains(name) { fail invalid() } }
+    if req.body_bytes().len() > 0 { fail invalid() }
+    admit(mut c, req)?
+    let found: Option<std.json.Value> = try {
+        match sql"SELECT ${sql.frag(COLUMNS)} FROM audit_events WHERE event_id = $id".query_opt<EventRow>()? {
+            .Some(row) => .Some(metadata(row)?)
+            .None => .None
+        }
+    } catch { _ => fail unavailable().stop() }
+    let event = found ?? fail sre.gate.refusal(404, "resource_not_found", "The requested resource was not found.").stop()
+    sre.wire.json(200, event)
+}
+
+priv fn admit(mut c: sre.gate.Call, req: http.Request)
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let unauthenticated = sre.gate.unauthenticated()
+    unauthenticated.message = "Authentication is required."
+    let _ = c.admit(req, sre.gate.scope("admin.read", "administrative_control", "audit"), sre.gate.Refusals {
+        denied: sre.gate.refusal(403, "resource_unavailable", "Resource unavailable."),
+        // Before the caller is admitted there is no subject to record; a later failure has one.
+        unavailable: .Some(unavailable().at("audit")),
+        unauthenticated,
+        audit_unavailable: unavailable(),
+    })?
+}
+
+/// A UUID in its canonical text, or an identifier as given.
+priv fn event_id(given: str) -> Option<str> {
+    if (try std.Uuid.parse(given)) is .Ok(uuid) { return .Some(uuid.text()) }
+    if sre.vocabulary.is_identifier(given) { .Some(given.clone()) } else { .None }
+}
+
+/// Whether an event id is one the log writes: a UUID, or the UUID of a correction.
+priv fn is_event_id(id: str) -> bool {
+    let uuid = if id.starts_with("cor_") { id[4..].clone() } else { id.clone() }
+    (try std.Uuid.parse(uuid)).is_ok()
+}
+
+priv const NON_LLM: [str; 6] = ["administrative_control", "mcp_server", "mcp_tool", "skill", "bok_collection", "service_operation"]
+
+/// Whether a stored event keeps the contract between its stage and its evidence. One that does
+/// not fails the read: the log is not to be trusted then, and no part of it is passed on.
+priv fn is_sound(row: EventRow) -> bool {
+    let identity = (row.identity ?? "null") != "null"
+    let resource = (row.resource ?? "null") != "null"
+    let alias = (row.model_alias_ref ?? "null") != "null"
+    let decision = (row.policy_decision ?? "null") != "null"
+    let routing = (row.routing ?? "null") != "null"
+    let consumption = (row.consumption ?? "null") != "null"
+    let kind = said(row.resource, "resource_type")
+    let failed_usage_read = row.operation == "usage.read"
+        && ((row.stage == "validation" && (row.response_status == 413 || row.response_status == 422)) || (row.stage == "audit" && row.response_status >= 500))
+        && said(row.policy_decision, "decision") == "allow" && identity && kind == "administrative_control" && !alias && !routing
+    let before_subject = (row.stage == "validation" || row.stage == "audit") && !failed_usage_read
+    if before_subject && (identity || resource || alias || decision || routing) { return false }
+    if row.outcome == "denied" && consumption { return false }
+    let non_llm = sre.json.one_of(kind, NON_LLM)
+    if non_llm && (alias || routing || consumption) { return false }
+    if sre.json.one_of(row.stage, ["authorization", "routing", "upstream", "response"]) && (!identity || !resource || (!non_llm && !alias)) { return false }
+    if consumption && !is_consumption(sre.json.parse(row.consumption ?? "") ?? std.json.Value.Null) { return false }
+    let redaction: Option<str> = .Some(row.redaction.clone())
+    let redacted = match row.content_state {
+        "absent" => said(redaction, "source_class") == "none"
+        "redacted" => said(redaction, "result") == "success"
+        _ => said(redaction, "result") == "failed"
+    }
+    redacted && (row.authoritative_acceptance != "rejected" || (row.reason_code == .Some("audit_unavailable") && row.ordinary_result == "suppressed"))
+}
+
+/// A text member of a stored document, empty when it has none.
+priv fn said(document: Option<str>, name: str) -> str {
+    let .Some(v) = sre.json.parse(document ?? "null") else { return "" }
+    sre.json.text(v, name) catch { _ => "" }
+}
+
+/// The published projection of a row: no content, no schema markers, and nothing for a member
+/// that is null, but for the three whose null means something.
+priv fn metadata(row: EventRow) -> std.json.Value fails { sql.Error } {
+    if !is_event_id(row.event_id) || !is_sound(row) { fail sql.Error.Decode }
+    let o = std.json.object()
+    o.push("event_id", .Str(row.event_id.clone()))
+    o.push("occurred_at", .Str(row.occurred_at.iso()))
+    o.push("operation", .Str(row.operation.clone()))
+    o.push("action", .Str(row.action.clone()))
+    o.push("stage", .Str(row.stage.clone()))
+    o.push("outcome", .Str(row.outcome.clone()))
+    o.push("reason_code", sre.json.tree(row.reason_code))
+    o.push("authorization_denial_cause", sre.json.tree(row.authorization_denial_cause))
+    o.push("response_status", std.json.Value.from_i64(row.response_status))
+    o.push("retryable", .Bool(row.retryable))
+    o.push("latency_ms", std.json.Value.from_i64(row.latency_ms))
+    o.push("correlation", without(document(.Some(row.correlation.clone()))?, "", true))
+    let decision = without(document(row.policy_decision)?, "policy_ref", false)
+    for (name, value) in [
+        ("identity", document(row.identity)?), ("resource", document(row.resource)?), ("model_alias_ref", document(row.model_alias_ref)?),
+        ("policy_decision", decision), ("routing", document(row.routing)?), ("consumption", document(row.consumption)?),
+        ("untrusted_input", document(row.untrusted_input)?), ("redaction", without(document(.Some(row.redaction.clone()))?, "tool_schema_version", false)),
+    ] {
+        if !(value is .Null) || name == "consumption" { o.push(name, value) }
+    }
+    o.push("content_state", .Str(row.content_state.clone()))
+    o.push("authoritative_acceptance", .Str(row.authoritative_acceptance.clone()))
+    o.push("ordinary_result", .Str(row.ordinary_result.clone()))
+    o.push("exporter_result", .Str(row.exporter_result.clone()))
+    if row.correction_of_event_id is .Some(id) { o.push("correction_of_event_id", .Str(id.clone())) }
+    o.finish()
+}
+
+/// A stored JSON document; an absent one reads as null.
+priv fn document(text: Option<str>) -> std.json.Value fails { sql.Error } {
+    match text {
+        .Some(s) => sre.json.parse(s) ?? fail sql.Error.Decode
+        .None => .Null
+    }
+}
+
+/// An object without the member `name`, and without its null members when `no_nulls`.
+priv fn without(v: std.json.Value, name: str, no_nulls: bool) -> std.json.Value {
+    let .Object { keys, values } = v else { return v.clone() }
+    let o = std.json.object()
+    for i in 0..keys.len() {
+        if keys.get(i) == name || (no_nulls && values.get(i) is .Null) { continue }
+        o.push(keys.get(i), values.get(i))
+    }
+    o.finish()
+}
+
+test "a list's instants and limits are read strictly" {
+    assert instant("2026-12-31t10:00:00.1234567+02:00")?.iso() == "2026-12-31T08:00:00.123456Z"
+    for bad in ["2026-12-31 10:00:00Z", "2026-12-31T10:00:00", "2026-12-31T24:00:00Z", "2026-12-31T10:00:60Z", "2026-02-30T10:00:00Z", "2026-12-31T10:00:00.Z", "2026-12-31T10:00:00+2:00"] {
+        assert (try instant(bad)).is_err()
+    }
+    assert whole_number(" +1_0 ") == .Some(10) && whole_number("-3") == .Some(-3)
+    for bad in ["", "1__0", "_1", "1.0", "+", "+_1", "x"] { assert whole_number(bad) is .None }
+}

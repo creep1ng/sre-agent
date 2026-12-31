@@ -1,0 +1,27 @@
+/// Request reading and response writing shared by every route.
+namespace sre.wire
+
+/// The query's name and value pairs, decoded.
+pub fn query_pairs(req: http.Request) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let raw = std.text.from_utf8_lossy(req.query())
+    for part in raw.split("&") {
+        if part.is_empty() { continue }
+        let eq = part.find("=") catch { _ => part.len() }
+        let name = ""
+        std.enc.push_percent_decode_form_lossy(mut name, part[0..eq])
+        let value = ""
+        if eq < part.len() { std.enc.push_percent_decode_form_lossy(mut value, part[eq + 1..]) }
+        out.push((name, value))
+    }
+    out
+}
+
+/// A path parameter, decoded; empty when the route has none at `at`.
+pub fn param(req: http.Request, at: u64) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, req.param(at) ?? "")
+    out
+}
+
+pub fn json(status: u16, payload: std.json.Value) -> http.Response { http.Response.json(status, payload) }

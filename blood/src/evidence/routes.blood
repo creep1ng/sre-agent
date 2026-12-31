@@ -1,0 +1,110 @@
+/// The evidence routes (ids 300 to 399) and the audit of each read.
+namespace sre.evidence
+
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let work = http.BodyPlan.Worker {}
+    b.add_with_plan(.Get, "/v1/audit-events", 300, work)?
+    b.add_with_plan(.Get, "/v1/audit-events/{id}", 301, work)?
+    b.add_with_plan(.Get, "/v1/usage/consumption", 310, work)?
+    b.add_with_plan(.Get, "/v1/usage/requests", 311, work)?
+}
+
+/// The routes exist when their reads can be audited.
+pub fn configured(settings: Map<str, str>) -> bool { !(settings.lookup("AUDIT_HMAC_KEY") ?? "").is_empty() }
+
+pub fn answer(route: u32, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let request_id = sre.gate.new_id() catch { e => return sre.gate.internal_error(e) }
+    let call = sre.gate.Call.open(request_id)
+    let outcome: Result<http.Response, sre.gate.Refusal> = try {
+        .Ok(match route {
+            300 => list_events(mut call, req)?
+            301 => get_event(mut call, req)?
+            _ => read_usage(mut call, req, route == 311)?
+        })
+    } catch {
+        sre.gate.Refused { why } => .Err(why)
+        e => return sre.gate.internal_error(e)
+    }
+    let (released, end) = call.end(move outcome)
+    let of_audit = route < 310
+    try {
+        sre.gate.append(if of_audit { audit_read(call, end)? } else { usage_read(call, end)? })?
+        released
+    } catch { _ => (if of_audit { unavailable() } else { sre.gate.audit_unavailable() }).response(call.request_id) }
+}
+
+/// Once a read of the log is admitted, every outcome shows its subject; before, none does.
+priv fn audit_read(c: sre.gate.Call, end: sre.gate.Ended) -> sre.gate.Event
+    needs { sre.Runtime, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let stage = if c.stage == "response" { "authorization" } else { c.stage.clone() }
+    let reason: Option<str> = if end.code == .Some("validation_error") { .Some("contract_validation_failed") } else { end.code.clone() }
+    let about = Subject { operation: "audit.project", action: "read_metadata", resource_type: "administrative_control", resource_id: "audit" }
+    let e = event(c, end, about, stage, stage == "authorization", reason)?
+    e.retryable = end.status == 503
+    e
+}
+
+/// A usage read shows its subject on a denial, and on every outcome once it was admitted.
+priv fn usage_read(c: sre.gate.Call, end: sre.gate.Ended) -> sre.gate.Event
+    needs { sre.Runtime, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let stage = if end.code is .None { "authorization" } else { c.stage.clone() }
+    let reason: Option<str> = match end.code {
+        .None => .None
+        .Some(code) => .Some(match code {
+            "validation_error" | "usage_scope_too_large" => "contract_validation_failed"
+            "storage_unavailable" => "upstream_unavailable"
+            other => other.clone()
+        })
+    }
+    let about = Subject { operation: "usage.read", action: "admin.read", resource_type: "administrative_control", resource_id: "usage" }
+    let e = event(c, end, about, stage, c.decision is .Some(_), reason)?
+    e.retryable = end.status == 500 || end.status == 503 || end.status == 504
+    e
+}
+
+/// The one bounded selector of a usage read; anything else, a repeated one included, is refused.
+priv fn selector(req: http.Request, no_body: bool) -> Selector fails { sre.gate.Refused } {
+    let refused = sre.gate.refusal(422, "validation_error", "Exactly one bounded usage selector is required.").at("validation")
+    let pairs = sre.wire.query_pairs(req)
+    if pairs.len() != 1 || (no_body && req.body_bytes().len() > 0) { fail refused.stop() }
+    let (name, value) = pairs[0].clone()
+    match name {
+        "request_id" => Selector { name, value: uuid(value) ?? fail refused.stop() }
+        "incident_id" if sre.json.sized(value, 1, 128) => Selector { name, value }
+        "month" if is_month(value) => Selector { name, value }
+        _ => fail refused.stop()
+    }
+}
+
+/// A UUID in any of its usual spellings, as its canonical text.
+priv fn uuid(given: str) -> Option<str> {
+    let s = given.clone()
+    if s.starts_with("urn:uuid:") { s = s[9..].clone() }
+    else if s.starts_with("{") && s.ends_with("}") && s.len() == 38 { s = s[1..37].clone() }
+    if s.len() == 32 && sre.vocabulary.all(s, { c => c != '-' && c < 128 }) { s = "${s[0..8]}-${s[8..12]}-${s[12..16]}-${s[16..20]}-${s[20..32]}" }
+    match try std.Uuid.parse(s) {
+        .Ok(id) => .Some(id.text())
+        .Err(_) => .None
+    }
+}
+
+priv fn read_usage(mut c: sre.gate.Call, req: http.Request, per_request: bool) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let by = selector(req, per_request)?
+    let storage = sre.gate.refusal(503, "storage_unavailable", "Usage storage is temporarily unavailable.").retry().at("audit")
+    let _ = c.admit(req, sre.gate.scope("admin.read", "administrative_control", "usage"), sre.gate.Refusals {
+        denied: sre.gate.refusal(403, "resource_unavailable", "Administrative read is not authorized."),
+        unavailable: .Some(storage.clone()),
+        unauthenticated: sre.gate.unauthenticated(),
+        audit_unavailable: sre.gate.audit_unavailable(),
+    })?
+    let found: Option<std.json.Value> = try {
+        match evidence_rows(by)? {
+            .Some(rows) => .Some(if per_request { attribute(by, rows)? } else { aggregate(by, rows)? })
+            .None => .None
+        }
+    } catch { _ => fail storage.stop() }
+    let read = found ?? fail sre.gate.refusal(413, "usage_scope_too_large", "The usage scope exceeds the read limit.").at("validation").stop()
+    sre.wire.json(200, read)
+}

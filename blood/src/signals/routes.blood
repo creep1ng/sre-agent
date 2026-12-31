@@ -1,0 +1,146 @@
+/// What reaches the workspace: alert episodes, change events and the decision taken on each
+/// (ids 750 to 799).
+namespace sre.signals
+
+pub fn routes(mut b: http.RouterBuilder, intake: bool) fails { http.RouteConflict } {
+    let work = http.BodyPlan.Worker {}
+    b.add_with_plan(.Get, "/v1/alerts", 750, work)?
+    b.add_with_plan(.Post, "/v1/changes", 751, work)?
+    b.add_with_plan(.Get, "/v1/changes", 752, work)?
+    b.add_with_plan(.Get, "/v1/event-decisions", 753, work)?
+    if intake { b.add_with_plan(.Post, "/v1/alert-intake/grafana", 754, work)? }
+}
+
+priv fn unavailable() -> sre.gate.Refusal { sre.gate.refusal(503, "storage_unavailable", "Storage unavailable.").retry_in("15") }
+
+/// A 422 that says what failed.
+pub fn invalid(message: str) -> sre.gate.Refused {
+    sre.gate.refusal(422, "contract_validation_failed", if message.is_empty() { "Contract validation failed." } else { message }).stop()
+}
+
+pub fn answer(route: u32, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, sre.Background, sre.incident.Flow, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let request_id = sre.gate.new_id() catch { _ => return unavailable().response("") }
+    if route == 754 { return receive(req, request_id) }
+    let call = sre.gate.Call.open(request_id)
+    let outcome: Result<http.Response, sre.gate.Refusal> = try {
+        .Ok(match route {
+            750 => list_alerts(mut call, req)?
+            751 => record_change(mut call, req)?
+            752 => list_changes(mut call, req)?
+            _ => list_decisions(mut call, req)?
+        })
+    } catch {
+        sre.gate.Refused { why } => .Err(why)
+        e => {
+            std.sys.Stdio.eprintln("signal storage failed: $e")
+            .Err(unavailable())
+        }
+    }
+    let (response, _) = call.end(move outcome)
+    response
+}
+
+priv fn admit(mut c: sre.gate.Call, req: http.Request, action: str) -> sre.gate.Admitted
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    c.admit(req, sre.gate.scope(action, "incident_workflow", "incident-response"), sre.gate.Refusals {
+        denied: sre.gate.refusal(403, "not_authorized", "Not authorized."), unavailable: .Some(unavailable()),
+        unauthenticated: sre.gate.unauthenticated(), audit_unavailable: sre.gate.audit_unavailable(),
+    })?
+}
+
+/// An instant to the second, UTC.
+pub fn seconds(t: sre.time.Ts) -> str { sre.time.Ts { micros: t.micros - std.i64.rem_floor(t.micros, 1_000_000) }.iso() }
+
+@derive(sql.Row)
+priv struct Episode {
+    episode_id: str, service: str, severity: str, status: str, starts_at: sre.time.Ts, summary: str, source: str, rule: str
+    last_received_at: sre.time.Ts, resolved_at: Option<sre.time.Ts>, triage: Option<str>, triage_incident_id: Option<str>
+}
+
+priv fn list_alerts(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let _ = admit(mut c, req, "alert.read")?
+    let evaluated_at = sre.time.now()
+    let rows = sql"SELECT e.episode_id, e.service, e.severity, e.status, e.starts_at, e.summary, e.source, e.rule, e.last_received_at, e.resolved_at, t.status AS triage, t.incident_id AS triage_incident_id FROM incident.alert_episodes e LEFT JOIN alert_triage t ON t.alert_id = e.episode_id WHERE e.status = 'firing' OR e.resolved_at > now() - interval '1 day' ORDER BY e.last_received_at DESC LIMIT 100".query_as<Episode>()?
+    let firing: Vec<std.json.Value> = []
+    let resolved: Vec<std.json.Value> = []
+    for e in rows {
+        let live = e.status == "firing"
+        let condition = if live { "${e.rule}: firing" } else { "${e.rule}: resolved at ${seconds(e.resolved_at ?? e.last_received_at)}" }
+        let alert = sre.doc.object([
+            ("alert_id", sre.doc.text(e.episode_id)), ("service", sre.doc.text(e.service)), ("severity", sre.doc.text(e.severity)), ("status", sre.doc.text("new")),
+            ("observed_at", sre.doc.text(seconds(e.starts_at))), ("summary", sre.doc.text(e.summary)), ("source", sre.doc.text(e.source)),
+            ("origin", sre.doc.object([
+                ("signal", sre.doc.text(e.rule)), ("condition", sre.doc.text(condition)), ("detector", sre.doc.text("grafana-alerting")),
+                ("observed_at", sre.doc.text(seconds(e.last_received_at))),
+            ])),
+            ("triage_status", sre.doc.text(match e.triage ?? "" { "open" => "triaging", "declared" => "declared", "linked" => "linked", "dismissed" => "dismissed", _ => "new" })),
+            ("incident_id", sre.doc.opt(e.triage_incident_id)),
+        ])
+        if live { firing.push(alert) } else { resolved.push(alert) }
+    }
+    http.Response.json(200, sre.doc.object([
+        ("evaluated_at", sre.doc.text(seconds(evaluated_at))), ("alerts", sre.doc.list(firing)), ("resolved", sre.doc.list(resolved)),
+    ])).with_header("Cache-Control", "no-store")
+}
+
+@derive(sql.Row)
+priv struct Decided {
+    decision_id: i64, event_kind: str, event_id: str, service: Option<str>, incident_id: Option<str>, title: str
+    occurred_at: sre.time.Ts, decision: str, rule: str, reason: str, decided_at: sre.time.Ts
+}
+
+@derive(sql.Row)
+priv struct Count { decision: str, total: i64 }
+
+/// The API path that shows the event itself.
+priv fn link(d: Decided) -> str {
+    match d.event_kind {
+        "alert" | "resolution" => "/v1/alerts/${d.event_id}/triage"
+        "investigation" => "/v1/incidents/${d.incident_id ?? "None"}/runs/${d.event_id}"
+        _ => {
+            // since = until = the change's own instant: the list holds that change.
+            let at = d.occurred_at.isoformat().replace(":", "%3A").replace("+", "%2B")
+            "/v1/changes?service=${d.service ?? "None"}&since=$at&until=$at"
+        }
+    }
+}
+
+priv fn list_decisions(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let f = Fields.of_query(req)
+    let since_given = f.instant("since")
+    let until_given = f.instant("until")
+    let wanted = f.choice("decision", ["ignore", "remember", "digest", "interrupt"], "'ignore', 'remember', 'digest' or 'interrupt'", false)
+    let limit = f.count("limit", 100, 200)
+    f.finish()?
+    let until = until_given ?? sre.time.now()
+    let since = since_given ?? until.plus_seconds(-86_400)
+    if since >= until { fail invalid("since: not < until") }
+    let _ = admit(mut c, req, "alert.read")?
+    let rows = sql"SELECT d.decision_id, d.event_kind, d.event_id, d.service, COALESCE(d.incident_id, e.incident_id) AS incident_id, d.title, d.occurred_at, d.decision, d.rule, d.reason, d.decided_at FROM incident.event_decisions d LEFT JOIN incident.alert_episodes e ON d.event_kind IN ('alert', 'resolution') AND e.episode_id = d.event_id WHERE d.decided_at >= $since AND d.decided_at < $until AND ($wanted::text IS NULL OR d.decision = $wanted::text) ORDER BY d.decided_at DESC, d.decision_id DESC LIMIT $limit".query_as<Decided>()?
+    let counted = sql"SELECT decision, count(*) AS total FROM incident.event_decisions WHERE decided_at >= $since AND decided_at < $until GROUP BY decision".query_as<Count>()?
+    let events: i64 = 0
+    let messages: i64 = 0
+    let counts = std.json.object()
+    let each: Vec<(str, i64)> = []
+    for name in ["ignore", "remember", "digest", "interrupt"] {
+        let total = if counted.find({ n => n.decision == name }) is .Some(n) { n.total } else { 0 }
+        events += total
+        if name == "interrupt" { messages = total }
+        each.push((name.clone(), total))
+    }
+    counts.push("events", sre.doc.int(events))
+    counts.push("messages", sre.doc.int(messages))
+    for pair in each { counts.push(pair.0, sre.doc.int(pair.1)) }
+    let decisions = rows.map({ d => sre.doc.object([
+        ("decision_id", sre.doc.int(d.decision_id)), ("event_kind", sre.doc.text(d.event_kind)), ("event_id", sre.doc.text(d.event_id)), ("service", sre.doc.opt(d.service)),
+        ("incident_id", sre.doc.opt(d.incident_id)), ("title", sre.doc.text(d.title)), ("decision", sre.doc.text(d.decision)), ("rule", sre.doc.text(d.rule)),
+        ("reason", sre.doc.text(d.reason)), ("occurred_at", sre.doc.text(seconds(d.occurred_at))), ("decided_at", sre.doc.text(seconds(d.decided_at))), ("link", sre.doc.text(link(d))),
+    ]) })
+    http.Response.json(200, sre.doc.object([
+        ("period", sre.doc.object([("since", sre.doc.text(seconds(since))), ("until", sre.doc.text(seconds(until)))])),
+        ("counts", counts.finish()), ("decisions", sre.doc.list(decisions)), ("request_id", sre.doc.text(c.request_id)),
+    ])).with_header("Cache-Control", "no-store")
+}

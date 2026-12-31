@@ -1,0 +1,91 @@
+/// Principals: who may call the platform, and whether they may still do so.
+namespace sre.control
+
+pub const PRINCIPALS_CREATE: Operation = Operation { name: "principals.create", action: "admin.write", resource_id: "principals" }
+pub const PRINCIPALS_LIST: Operation = Operation { name: "principals.list", action: "admin.read", resource_id: "principals" }
+pub const PRINCIPALS_GET: Operation = Operation { name: "principals.get", action: "admin.read", resource_id: "principals" }
+pub const PRINCIPALS_STATUS: Operation = Operation { name: "principals.status.replace", action: "admin.write", resource_id: "principals" }
+
+@derive(std.Json, sql.Row)
+pub struct PrincipalView {
+    pub principal_id: str
+    pub kind: str
+    pub display_name: str
+    pub status: str
+    pub created_at: sre.time.Ts
+    pub updated_at: sre.time.Ts
+}
+
+@derive(std.Json)
+priv struct PrincipalPage { items: Vec<PrincipalView>, limit: i64, truncated: bool }
+
+priv fn find_principal(id: str) -> Option<PrincipalView> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT principal_id, kind, display_name, status, created_at, updated_at FROM principals WHERE principal_id = $id".query_opt<PrincipalView>()?
+}
+
+pub fn create_principal(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let key = idempotency_key(req)?
+    let raw = body(req)?
+    let (id, kind, name) = try {
+        sre.json.closed(raw, ["principal_id", "kind", "display_name"])?
+        (sre.json.text(raw, "principal_id")?, sre.json.text(raw, "kind")?, sre.json.text(raw, "display_name")?)
+    } catch { _ => fail invalid() }
+    if !sre.vocabulary.is_identifier(id) || !(kind == "human" || kind == "agent") || !sre.json.sized(name, 1, 200) { fail invalid() }
+    let a = admit(mut c, req, PRINCIPALS_CREATE)?
+    let bound = sre.gate.binding(a, "POST", "/v1/principals", key, sre.json.sha256(raw), id)
+    let made: Option<PrincipalView> = try {
+        sql.tx { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                if bound.claim()? is .Some(replay) { find_principal(id)? } else {
+                    let now = sre.time.now()
+                    let _ = sql"INSERT INTO principals (principal_id, kind, display_name, status, created_at, updated_at) VALUES ($id, $kind, $name, 'active', $now, $now)".exec()?
+                    find_principal(id)?
+                }
+            }
+        }?
+    } catch {
+        sre.gate.KeyConflict {} | sql.Error.UniqueViolation => fail idempotency_conflict()
+        e => fail e
+    }
+    http.Response.json(201, made)
+}
+
+pub fn list_principals(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let limit = page_limit(query(req, ["limit"])?)?
+    let _ = admit(mut c, req, PRINCIPALS_LIST)?
+    let items = sql"SELECT principal_id, kind, display_name, status, created_at, updated_at FROM principals ORDER BY created_at, principal_id LIMIT ${limit + 1}".query_as<PrincipalView>()?
+    let truncated = items.len().to_i64() > limit
+    items.truncate(limit.to_u64())
+    http.Response.json(200, PrincipalPage { items, limit, truncated })
+}
+
+pub fn get_principal(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let id = identifier(req, 0)?
+    let _ = admit(mut c, req, PRINCIPALS_GET)?
+    http.Response.json(200, find_principal(id)? ?? fail not_found())
+}
+
+/// `{status, expected_updated_at}`, the body every (de)activation takes.
+pub fn status_change(req: http.Request) -> (str, sre.time.Ts) fails { sre.gate.Refused } {
+    let raw = body(req)?
+    let (status, expected) = try {
+        sre.json.closed(raw, ["status", "expected_updated_at"])?
+        (sre.json.text(raw, "status")?, sre.time.parse(sre.json.text(raw, "expected_updated_at")?)?)
+    } catch { _ => fail invalid() }
+    if status != "active" && status != "inactive" { fail invalid() }
+    (status, expected)
+}
+
+pub fn replace_principal_status(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let id = identifier(req, 0)?
+    let (status, expected) = status_change(req)?
+    let _ = admit(mut c, req, PRINCIPALS_STATUS)?
+    let changed = sql"UPDATE principals SET status = $status, updated_at = ${sre.time.now()} WHERE principal_id = $id AND updated_at = $expected RETURNING principal_id, kind, display_name, status, created_at, updated_at".returning_opt<PrincipalView>()?
+    if changed is .Some(p) { return http.Response.json(200, p) }
+    if find_principal(id)? is .None { fail not_found() }
+    fail status_conflict()
+}

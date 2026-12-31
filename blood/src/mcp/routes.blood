@@ -1,0 +1,55 @@
+/// The MCP routes (ids 500 to 599) and the audit of each use, without arguments or results.
+namespace sre.mcp
+
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let work = http.BodyPlan.Worker {}
+    b.add_with_plan(.Get, "/v1/mcp/discovery", 500, work)?
+    b.add_with_plan(.Post, "/v1/mcp/tools/{tool_id}", 501, work)?
+}
+
+/// The routes exist when a server is configured and their use can be audited.
+pub fn configured(settings: Map<str, str>) -> bool {
+    !(settings.lookup("GRAFANA_MCP_ENDPOINT") ?? "").is_empty() && !(settings.lookup("AUDIT_HMAC_KEY") ?? "").is_empty()
+}
+
+/// What is wrong with the server's settings.
+pub fn misconfigured(settings: Map<str, str>) -> Option<str> {
+    let endpoint = settings.lookup("GRAFANA_MCP_ENDPOINT") ?? ""
+    if endpoint.is_empty() { return .None }
+    let given = "${settings.lookup("GRAFANA_MCP_TOKEN") ?? ""}${settings.lookup("MCP_GRAFANA_SERVER_TOKEN") ?? ""}"
+    if given.is_empty() { return .Some("GRAFANA_MCP_TOKEN is required with GRAFANA_MCP_ENDPOINT") }
+    if endpoint.starts_with("http://") || endpoint.starts_with("https://") { .None } else { .Some("GRAFANA_MCP_ENDPOINT must be an absolute HTTP URL") }
+}
+
+pub fn answer(route: u32, req: http.Request) -> http.Response
+    needs { sql.Db, http.Client, sre.Runtime, Session, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let request_id = sre.gate.new_id() catch { e => return sre.gate.internal_error(e) }
+    let call = sre.gate.Call.open(request_id)
+    let quiet = false
+    let outcome: Result<http.Response, sre.gate.Refusal> = try {
+        .Ok(if route == 500 { discover(mut call, req)? } else { invoke(mut call, req, mut quiet)? })
+    } catch {
+        sre.gate.Refused { why } => .Err(why)
+        e => return sre.gate.internal_error(e)
+    }
+    let (released, end) = call.end(move outcome)
+    // An unknown credential and an inactive contract leave no audit; an inactive principal does.
+    if quiet || (end.status == 401 && !call.inactive) { return released }
+    let about = if route == 500 {
+        sre.evidence.Subject { operation: "mcp.discovery", action: "read_metadata", resource_type: "mcp_server", resource_id: SERVER_ID }
+    } else {
+        sre.evidence.Subject { operation: "mcp.invoke", action: "invoke", resource_type: "mcp_tool", resource_id: sre.wire.param(req, 0) }
+    }
+    let shown = !sre.json.one_of(call.stage, ["validation", "authentication", "audit"])
+    // A refusal by grant names no reason of its own.
+    let reason: Option<str> = match end.code {
+        .Some(code) if end.status != 403 => .Some(if code == "upstream_timeout" { "upstream_failed" } else { code.clone() })
+        _ => .None
+    }
+    try {
+        let e = sre.evidence.event(call, end, about, call.stage, shown, reason)?
+        e.denial = .None
+        sre.gate.append(e)?
+        released
+    } catch { _ => sre.gate.audit_unavailable().response(call.request_id) }
+}

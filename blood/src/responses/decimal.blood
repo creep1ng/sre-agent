@@ -1,0 +1,158 @@
+/// Exact decimals of any length, for money. The database keeps up to 56 digits and a price may
+/// carry 128, more than a fixed-width decimal holds, so the coefficient is a big integer.
+namespace sre.responses
+
+/// `(-1)^negative * digits * 10^exponent`; the exponent is kept as written, as `1.50` is not `1.5`.
+pub struct Dec { pub negative: bool, pub digits: std.bigint.BigInt, pub exponent: i64 }
+
+/// The significant digits of a sum or a product that is not computed exactly.
+pub const PRECISION: u64 = 28
+/// No exponent past this is read, so exponents can be added without overflow.
+priv const MAX_EXPONENT: i64 = 999_999_999_999_999
+
+pub fn Dec.zero() -> Dec { Dec { negative: false, digits: std.bigint.BigInt.zero(), exponent: 0 } }
+
+pub fn Dec.from_int(n: i64) -> Dec {
+    let whole = std.bigint.BigInt.from_i64(n)
+    Dec { negative: n < 0, digits: whole.abs(), exponent: 0 }
+}
+
+/// Decimal text with an optional exponent, `None` for anything else, infinities included.
+/// Surrounding space and digit-group underscores are ignored.
+pub fn Dec.parse(raw: str) -> Option<Dec> {
+    let s = raw.trim().replace("_", "")
+    let at: u64 = 0
+    let negative = s.starts_with("-")
+    if negative || s.starts_with("+") { at = 1 }
+    let digits = ""
+    let fraction: i64 = 0
+    let pointed = false
+    while at < s.len() {
+        let c = s.byte(at)
+        if c >= '0' && c <= '9' {
+            digits.push(s[at..at + 1])
+            if pointed { fraction += 1 }
+        } else if c == '.' && !pointed { pointed = true }
+        else { break }
+        at += 1
+    }
+    if digits.is_empty() { return .None }
+    let exponent: i64 = 0
+    if at < s.len() {
+        if s.byte(at) != 'e' && s.byte(at) != 'E' { return .None }
+        let text = s[at + 1..].clone()
+        if text.starts_with("+") { text = text[1..].clone() }
+        exponent = std.num.parse_i64(text) catch { _ => return .None }
+        if exponent > MAX_EXPONENT || exponent < 0 - MAX_EXPONENT { return .None }
+    }
+    let whole = std.bigint.BigInt.parse(digits) catch { _ => return .None }
+    .Some(Dec { negative, digits: whole, exponent: exponent - fraction })
+}
+
+pub fn Dec.is_zero(d: Dec) -> bool { d.digits.is_zero() }
+pub fn Dec.is_negative(d: Dec) -> bool { d.negative && !d.digits.is_zero() }
+
+/// How many digits the coefficient has; zero has one.
+pub fn Dec.length(d: Dec) -> u64 { d.digits.to_str().len() }
+
+/// The coefficient at a smaller exponent. Callers bound the distance.
+priv fn at_exponent(d: Dec, exponent: i64) -> std.bigint.BigInt {
+    let scaled = d.digits.mul(ten_to((d.exponent - exponent).to_u64()))
+    if d.negative { scaled.neg() } else { scaled }
+}
+
+priv fn ten_to(n: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(10).pow(n.to_u32()) }
+
+/// Compares by value. Sizes are compared first, so two far exponents never build a huge number.
+pub fn Dec.cmp(a: Dec, b: Dec) -> Ordering {
+    let sign_a: i64 = if a.is_zero() { 0 } else if a.negative { -1 } else { 1 }
+    let sign_b: i64 = if b.is_zero() { 0 } else if b.negative { -1 } else { 1 }
+    if sign_a != sign_b || sign_a == 0 { return sign_a.cmp(sign_b) }
+    let size_a = a.exponent + a.length().to_i64()
+    let size_b = b.exponent + b.length().to_i64()
+    if size_a != size_b { return if sign_a > 0 { size_a.cmp(size_b) } else { size_b.cmp(size_a) } }
+    let low = std.num.min(a.exponent, b.exponent)
+    at_exponent(a, low).cmp(at_exponent(b, low))
+}
+
+/// The exact sum. Both exponents must be bounded: the caller checks a price before adding it.
+pub fn Dec.add(a: Dec, b: Dec) -> Dec {
+    let low = std.num.min(a.exponent, b.exponent)
+    let sum = at_exponent(a, low).add(at_exponent(b, low))
+    Dec { negative: sum.is_neg(), digits: sum.abs(), exponent: low }
+}
+
+pub fn Dec.neg(d: Dec) -> Dec { Dec { negative: !d.negative, digits: d.digits.clone(), exponent: d.exponent } }
+pub fn Dec.sub(a: Dec, b: Dec) -> Dec { a.add(b.neg()) }
+
+/// The exact product with a whole number.
+pub fn Dec.times(d: Dec, n: i64) -> Dec {
+    let by = Dec.from_int(n)
+    Dec { negative: d.negative != by.negative, digits: d.digits.mul(by.digits), exponent: d.exponent }
+}
+
+/// Rounded half to even to [[PRECISION]] significant digits.
+pub fn Dec.rounded(d: Dec) -> Dec {
+    let length = d.length()
+    if length <= PRECISION { return d.clone() }
+    let cut = length - PRECISION
+    let (kept, rest) = d.digits.div_rem(ten_to(cut)) catch { _ => return d.clone() }
+    let half = ten_to(cut - 1).mul(std.bigint.BigInt.from_u64(5))
+    let up = match rest.cmp(half) {
+        .Greater => true
+        .Less => false
+        .Equal => (kept.to_u64_wrapping() & 1) == 1
+    }
+    if up { kept = kept.add(std.bigint.BigInt.one()) }
+    // Rounding 99..9 up gives one digit more, and it is a zero.
+    Dec { negative: d.negative, digits: kept, exponent: d.exponent + cut.to_i64() }
+}
+
+/// How many whole times a positive `price` fits in a nonnegative `amount`, at most `ceiling`.
+pub fn Dec.fits(amount: Dec, price: Dec, ceiling: i64) -> i64 {
+    if !(price.times(ceiling).cmp(amount) is .Greater) { return ceiling }
+    let low = std.num.min(amount.exponent, price.exponent)
+    let whole = at_exponent(amount, low).div(at_exponent(price, low)) catch { _ => return 0 }
+    whole.to_i64_checked() catch { _ => ceiling }
+}
+
+/// A whole number that fits in 64 bits.
+pub fn Dec.to_int(d: Dec) -> Option<i64> {
+    if d.is_zero() { return .Some(0) }
+    if d.exponent < 0 || d.exponent > 19 { return .None }
+    (try at_exponent(d, 0).to_i64_checked()).ok()
+}
+
+/// Plain digits without an exponent, as the contract and `numeric` take them.
+pub fn Dec.text(d: Dec) -> str {
+    let digits = d.digits.to_str()
+    if d.exponent > 0 && !d.is_zero() { digits.push("0".repeat(d.exponent.to_u64())) }
+    if d.exponent < 0 {
+        let places = (0 - d.exponent).to_u64()
+        if digits.len() <= places { digits = "${"0".repeat(places + 1 - digits.len())}$digits" }
+        let point = digits.len() - places
+        digits = "${digits[0..point]}.${digits[point..]}"
+    }
+    if d.negative { "-$digits" } else { digits }
+}
+
+priv fn dec(s: str) -> Dec { Dec.parse(s) ?? Dec.zero() }
+
+test "decimal text keeps its digits and refuses what is not a number" {
+    assert dec("0.0012300").text() == "0.0012300"
+    assert dec("5E-8").text() == "0.00000005" && dec(" 1_0.5 ").text() == "10.5"
+    assert dec("1E+3").text() == "1000" && dec("0E+3").text() == "0" && dec("-2.50").text() == "-2.50"
+    for bad in ["", "NaN", "Infinity", "1.2.3", "1e", "abc", "."] { assert Dec.parse(bad) is .None }
+}
+
+test "money is added, compared and divided exactly" {
+    assert dec("0.1").add(dec("0.2")).cmp(dec("0.3")) is .Equal
+    assert dec("1e900000000000").cmp(dec("2")) is .Greater && dec("-1").cmp(dec("0")) is .Less
+    assert dec("5").sub(dec("0.0000000000000000000000000000001")).text() == "4.9999999999999999999999999999999"
+    assert dec("1").fits(dec("0.3"), 100) == 3 && dec("1").fits(dec("0.001"), 100) == 100
+}
+
+test "a sum past 28 digits rounds half to even" {
+    assert dec("1.00000000000000000000000000005").rounded().text() == "1.000000000000000000000000000"
+    assert dec("1.0000000000000000000000000015").rounded().text() == "1.000000000000000000000000002"
+}

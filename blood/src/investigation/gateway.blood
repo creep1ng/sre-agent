@@ -1,0 +1,290 @@
+/// The investigator's own calls to the governed gateway, with the agent's key and nothing else.
+namespace sre.investigation
+
+pub struct Gateway { pub url: str, pub key: str, pub alias: str, pub model_ms: u64 }
+
+pub fn Gateway.configured() -> Option<Gateway> needs { sre.Runtime } {
+    let url = sre.Runtime.setting("INVESTIGATOR_GATEWAY_URL") ?? return .None
+    let key = sre.Runtime.setting("INVESTIGATOR_GATEWAY_API_KEY") ?? return .None
+    let alias = sre.Runtime.setting("INVESTIGATOR_MODEL_ALIAS") ?? return .None
+    // One model call may wait for the endpoint catalog, then the provider. 15 s more cover the
+    // gateway's own work.
+    let provider = std.num.parse_f64(sre.Runtime.setting("OPENROUTER_TIMEOUT_SECONDS") ?? "30") catch { _ => 30.0 }
+    let calls = if sre.Runtime.setting("OPENROUTER_MANAGEMENT_API_KEY") is .Some(_) { 2.0 } else { 1.0 }
+    let seconds = calls * provider + 15.0
+    .Some(Gateway { url: if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url }, key, alias, model_ms: ((if seconds > 180.0 { 180.0 } else { seconds }) * 1000.0).to_u64() })
+}
+
+/// How a call failed: `denied` (401, 403), `transient` (network, timeout, 5xx) or `rejected`.
+@derive(Copy, Eq, Show)
+pub enum Kind { Denied, Transient, Rejected }
+
+pub fn Kind.name(k: Kind) -> str { match k { .Denied => "denied", .Transient => "transient", .Rejected => "rejected" } }
+
+pub struct CallFailed {
+    pub kind: Kind
+    /// The answer's status, or 0 when none arrived.
+    pub status: u16 = 0
+    pub request_id: Option<str> = .None
+    /// The producer's reason, such as `index_unavailable`.
+    pub code: Option<str> = .None
+    pub timed_out: bool = false
+}
+
+pub fn CallFailed.detail(e: CallFailed) -> str {
+    if e.status == 0 { "gateway ${e.kind.name()}" } else { "gateway ${e.kind.name()} (${e.status})" }
+}
+
+pub struct Answer { pub status: u16, pub body: std.json.Value, pub header_id: Option<str> }
+
+priv fn uuid(s: Option<str>) -> Option<str> {
+    let text = s ?? return .None
+    if (try std.Uuid.parse(text)) is .Ok(id) { .Some(id.text()) } else { .None }
+}
+
+priv fn send(g: Gateway, method: http.Method, path: str, body: Option<std.json.Value>, ms: u64) -> Answer needs { http.Client } fails { CallFailed } {
+    let request = http.ClientRequest.new(method, "${g.url}$path")
+    if body is .Some(b) { request = request.with_json_body(std.json.encode(b)) }
+    request = request.with_timeout(http.ClientTimeout { connect_ms: std.num.min(ms, 10_000), headers_ms: ms, total_ms: ms, idle_ms: ms })
+    let signed = request.with_header("Authorization", "Bearer ${g.key}") catch { _ => fail CallFailed { kind: .Rejected } }
+    let r = http.Client.execute(signed) catch { e => fail CallFailed { kind: .Transient, timed_out: timed_out(e) } }
+    Answer { status: r.status, body: sre.json.parse(r.body) ?? .Null, header_id: uuid(r.header("x-request-id")) }
+}
+
+priv fn timed_out(e: http.ClientError) -> bool {
+    match e { .Request { kind, .. } => kind is .Timeout { .. }, _ => false }
+}
+
+/// The failure an answer other than 200 stands for.
+priv fn failure(a: Answer) -> CallFailed {
+    let kind = if a.status == 401 || a.status == 403 { Kind.Denied } else if a.status >= 500 { Kind.Transient } else { Kind.Rejected }
+    CallFailed { kind, status: a.status, request_id: uuid(sre.doc.str_at(a.body, "request_id")), code: sre.doc.str_at(sre.doc.object_at(a.body, "error"), "code") }
+}
+
+pub struct Reply { pub text: str, pub request_id: str }
+
+/// One model call. It is never retried: a timeout or 5xx may follow an accepted request.
+pub fn Gateway.respond(g: Gateway, input: str, incident_id: str, run_id: str, task_id: str, ms: u64) -> Reply needs { http.Client } fails { CallFailed } {
+    let a = send(g, .Post, "/v1/responses", .Some(sre.doc.object([
+        ("model", sre.doc.text(g.alias)), ("input", sre.doc.text(input)), ("incident_id", sre.doc.text(incident_id)), ("run_id", sre.doc.text(run_id)), ("task_id", sre.doc.text(task_id)),
+    ])), ms)?
+    if a.status != 200 { fail failure(a) }
+    let bad = CallFailed { kind: .Rejected, status: 200, request_id: uuid(sre.doc.str_at(a.body, "request_id")) }
+    let parts: Vec<str> = []
+    for m in sre.doc.items_at(a.body, "output") { for p in sre.doc.items_at(m, "content") { parts.push(sre.doc.str_at(p, "text") ?? fail bad) } }
+    if parts.is_empty() || sre.doc.str_at(a.body, "status") != .Some("completed") { fail bad }
+    Reply { text: std.text.join(parts, "\n"), request_id: bad.request_id.clone() ?? fail bad }
+}
+
+/// A tool the run may call, with the schema of its arguments.
+pub struct Tool { pub name: str, pub schema: std.json.Value }
+
+pub const CHANGES_TOOL: str = "midnight_recent_changes"
+priv const CHANGES_SCHEMA: str = r#"{"type":"object","description":"Recent deploys, rollbacks and CI results of one service, newest first.","properties":{"service":{"type":"string"}},"required":["service"],"additionalProperties":false}"#
+
+/// The tools the agent's identity sees now, and the discovery's request id.
+pub fn Gateway.discover(g: Gateway) -> (Vec<Tool>, str) needs { http.Client } fails { CallFailed } {
+    let a = send(g, .Get, "/v1/mcp/discovery", .None, g.model_ms)?
+    if a.status != 200 { fail failure(a) }
+    let id = uuid(sre.doc.str_at(a.body, "request_id")) ?? fail CallFailed { kind: .Rejected }
+    let tools: Vec<Tool> = []
+    for t in sre.doc.items_at(a.body, "tools") {
+        let name = sre.doc.str_at(t, "tool_id") ?? fail CallFailed { kind: .Rejected, request_id: .Some(id.clone()) }
+        tools.push(Tool { name, schema: sre.doc.object_at(t, "input_schema") })
+    }
+    // The change history is one more tool when this identity can read it.
+    let probe = try send(g, .Get, "/v1/changes?limit=1", .None, g.model_ms)
+    if probe is .Ok(p) && p.status == 200 { tools.push(Tool { name: CHANGES_TOOL.clone(), schema: sre.json.parse(CHANGES_SCHEMA) ?? .Null }) }
+    (tools, id)
+}
+
+pub struct ToolResult {
+    pub source: str
+    pub summary: str
+    pub datasource_uid: Option<str> = .None
+    pub query: Option<str> = .None
+    pub time_window: Option<str> = .None
+    pub request_id: Option<str> = .None
+    /// The tool answered with no data.
+    pub empty: bool = false
+}
+
+pub fn Gateway.collect(g: Gateway, tool: str, arguments: std.json.Value, ms: u64) -> ToolResult needs { http.Client } fails { CallFailed } {
+    if tool == CHANGES_TOOL { return changes(g, arguments, ms)? }
+    let sent = arguments.clone()
+    if tool == "query_elasticsearch" && sre.doc.str_at(arguments, "query") is .Some(q) { sre.doc.set(mut sent, "query", .Str(service_terms(q))) }
+    let a = send(g, .Post, "/v1/mcp/tools/$tool", .Some(sent.clone()), ms)?
+    if a.status != 200 { fail failure(a) }
+    let bad = CallFailed { kind: .Rejected, status: 200, request_id: a.header_id.clone() }
+    let id = a.header_id.clone() ?? fail bad
+    let (summary, empty) = match tool {
+        "query_prometheus" => prometheus(a.body) ?? fail bad
+        "query_elasticsearch" => logs(a.body) ?? fail bad
+        _ => fail bad
+    }
+    let end = sre.doc.str_at(sent, "end_time")
+    ToolResult {
+        source: "grafana-mcp",
+        summary: if summary.is_empty() { "Governed MCP query returned an empty result." } else { sre.incident.cut(summary, 8000) },
+        datasource_uid: sre.doc.str_at(sent, "datasource_uid"),
+        query: if sre.doc.has(sent, "expr") { sre.doc.str_at(sent, "expr") } else { sre.doc.str_at(sent, "query") },
+        time_window: if sre.doc.get(sent, "start_time") is .Some(s) && !(s is .Null) { .Some("${shown(s)}/${end ?? "None"}") } else { end },
+        request_id: .Some(id), empty,
+    }
+}
+
+priv fn shown(v: std.json.Value) -> str { if v is .Str(s) { s.clone() } else { std.json.encode(v) } }
+
+/// A metric result as compact text in the contract's member order, when it has the contract's
+/// shape.
+priv fn prometheus(body: std.json.Value) -> Option<(str, bool)> {
+    if (try sre.json.closed(body, ["result_type", "result", "warnings"])).is_err() { return .None }
+    let kind = sre.doc.str_at(body, "result_type")?
+    let result = sre.doc.get(body, "result")?
+    let .List(items) = result else { return .None }
+    let series = kind == "matrix" || kind == "vector"
+    if !series && !sre.json.one_of(kind, ["scalar", "string", "indeterminate"]) { return .None }
+    if !(sre.doc.get(body, "warnings") is .Some(.List(_))) { return .None }
+    for i in 0..items.len() { if series != sre.doc.is_object(items.get(i)) { return .None } }
+    if !series && !(items.len() == 2 && items.get(0) is .Number(_) && items.get(1) is .Str(_)) { return .None }
+    let ordered = sre.doc.object([("result_type", sre.doc.text(kind)), ("result", result.clone()), ("warnings", sre.doc.get(body, "warnings") ?? .Null)])
+    .Some((std.json.encode(ordered), items.len() == 0))
+}
+
+/// What a log record says, without the host and SDK metadata every record repeats.
+priv fn log_record(document: std.json.Value) -> std.json.Value {
+    let inner = sre.doc.get(document, "_source") ?? .Null
+    let r = if sre.doc.is_object(inner) { inner } else { document.clone() }
+    let o = std.json.object()
+    let at = sre.doc.get(r, "@timestamp") ?? sre.doc.get(r, "timestamp") ?? .Null
+    if !(at is .Null) { o.push("timestamp", at) }
+    let service = sre.doc.get(sre.doc.object_at(r, "resource"), "service.name") ?? .Null
+    if !(service is .Null) { o.push("service", service) }
+    let level = sre.doc.get(r, "severity") ?? .Null
+    let severity = if sre.doc.is_object(level) { sre.doc.get(level, "text") ?? .Null } else { level }
+    if !(severity is .Null) { o.push("severity", severity) }
+    let body = sre.doc.get(r, "body") ?? .Null
+    if !(body is .Null) { o.push("body", .Str(sre.incident.cut(if body is .Str(s) { s.clone() } else { sre.json.spaced(body) }, 1000))) }
+    let attributes = std.json.object()
+    let kept: u64 = 0
+    let all = sre.doc.object_at(r, "attributes")
+    for key in sre.doc.keys(all) { if key != "data_stream" { attributes.push(key, sre.doc.get(all, key) ?? .Null); kept += 1 } }
+    if kept > 0 { o.push("attributes", attributes.finish()) }
+    let trace = sre.doc.get(r, "traceId") ?? .Null
+    if !(trace is .Null) { o.push("trace_id", trace) }
+    o.finish()
+}
+
+/// The records in the order the server returned them, each once.
+priv fn logs(body: std.json.Value) -> Option<(str, bool)> {
+    let total = sre.doc.int_at(body, "total")?
+    if !(sre.doc.get(body, "documents") is .Some(.List(_))) || !(sre.doc.get(body, "warnings") is .Some(.List(_))) { return .None }
+    let documents = sre.doc.items_at(body, "documents")
+    let records: Vec<std.json.Value> = []
+    for d in documents {
+        if !sre.doc.is_object(d) { return .None }
+        let record = log_record(d)
+        if !records.any({ r => sre.doc.same(r, record) }) { records.push(record) }
+    }
+    let text = sre.json.compact(sre.doc.object([("total", sre.doc.int(total)), ("documents", sre.doc.list(records)), ("warnings", sre.doc.get(body, "warnings") ?? .Null)]))
+    .Some((text, total == 0 && documents.is_empty()))
+}
+
+/// The logs index keeps the service under resource.service.name; a hyphenated value unquoted is
+/// split by the parser.
+priv fn service_terms(query: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < query.len() {
+        let hit = query.find_from("service.name:", at) catch { _ => query.len() }
+        if hit == query.len() {
+            out.push(query[at..])
+            break
+        }
+        let from = if hit >= at + 9 && query[hit - 9..hit] == "resource." { hit - 9 } else { hit }
+        let free = from == 0 || !(sre.vocabulary.all(query[from - 1..from].clone(), { c => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' }))
+        let start = hit + 13
+        let end = start
+        if end < query.len() && query.byte(end) == '"' {
+            end = (query.find_from("\"", end + 1) catch { _ => query.len() - 1 }) + 1
+        } else {
+            while end < query.len() && !sre.vocabulary.all(query[end..end + 1].clone(), { c => c == ' ' || c == '(' || c == ')' || c == '"' || (c >= 9 && c <= 13) }) { end += 1 }
+        }
+        if !free || end == start {
+            out.push(query[at..end])
+        } else {
+            let value = query[start..end].clone()
+            out.push(query[at..from])
+            out.push("resource.service.name:")
+            out.push(if value.contains("-") && !value.starts_with("\"") { "\"$value\"" } else { value })
+        }
+        at = end
+    }
+    out
+}
+
+priv fn changes(g: Gateway, arguments: std.json.Value, ms: u64) -> ToolResult needs { http.Client } fails { CallFailed } {
+    let service = match sre.doc.get(arguments, "service") { .Some(.Str(s)) => s.clone(), .Some(v) if !(v is .Null) => std.json.encode(v), _ => "None" }
+    let encoded = ""
+    std.enc.push_percent(mut encoded, service, .Component)
+    let a = send(g, .Get, "/v1/changes?service=$encoded&limit=10", .None, ms)?
+    // A service name the gateway refuses is an answer the model can correct.
+    if a.status == 422 { fail CallFailed { kind: .Rejected, code: .Some("upstream_invalid") } }
+    if a.status != 200 { fail failure(a) }
+    let kept: Vec<std.json.Value> = []
+    for c in sre.doc.items_at(a.body, "changes") {
+        let o = std.json.object()
+        for name in ["kind", "status", "version", "commit_sha", "author", "url", "occurred_at"] { o.push(name, sre.doc.get(c, name) ?? fail CallFailed { kind: .Rejected }) }
+        kept.push(o.finish())
+    }
+    // Cut at a whole change, newest kept, never in the middle of one.
+    let summary = "No change recorded for $service."
+    while !kept.is_empty() {
+        summary = sre.json.spaced(sre.doc.list(kept), false)
+        if sre.json.sized(summary, 0, 8000) { break }
+        kept.truncate(kept.len() - 1)
+    }
+    ToolResult { source: "change-events", summary: sre.incident.cut(summary, 8000), query: .Some("/v1/changes?service=$service"), request_id: uuid(sre.doc.str_at(a.body, "request_id")) }
+}
+
+pub struct Fragment { pub locator: str, pub title: str, pub source_ref: str, pub content: str }
+
+priv const BOK_RESULTS: u64 = 5
+
+/// One search in an exact collection version. Anything of another version, or outside the
+/// locator's contract, is rejected, so no citation mixes versions.
+pub fn Gateway.search(g: Gateway, collection: str, query: str) -> Vec<Fragment> needs { http.Client } fails { CallFailed } {
+    let at = collection.find("@") catch { _ => fail CallFailed { kind: .Rejected } }
+    let id = collection[0..at].clone()
+    let version = collection[at + 1..].clone()
+    let a = send(g, .Post, "/v1/bok/collections/$id/versions/$version/search", .Some(sre.doc.object([("query", sre.doc.text(query)), ("limit", sre.doc.int(5))])), g.model_ms) catch {
+        CallFailed { timed_out, .. } => fail CallFailed { kind: .Transient, code: .Some(if timed_out { "timeout" } else { "network" }), timed_out }
+    }
+    if a.status != 200 { fail failure(a) }
+    let bad = CallFailed { kind: .Rejected, status: 200, request_id: uuid(sre.doc.str_at(a.body, "request_id")) }
+    let found = sre.doc.items_at(a.body, "results")
+    if found.len() > BOK_RESULTS || !(sre.doc.get(a.body, "results") is .Some(.List(_))) { fail bad }
+    let out: Vec<Fragment> = []
+    for f in found {
+        let document = sre.doc.str_at(f, "document_id") ?? fail bad
+        let section = sre.doc.str_at(f, "section_id") ?? fail bad
+        let chunk = sre.doc.int_at(f, "chunk_index") ?? fail bad
+        if sre.doc.str_at(f, "collection_id") != .Some(id.clone()) || sre.doc.str_at(f, "version") != .Some(version.clone())
+            || !is_part(document) || !is_part(section) || chunk < 0 || chunk > 1_000_000 { fail bad }
+        out.push(Fragment {
+            locator: "/v1/bok/collections/$id/versions/$version/chunks/$document/$section/$chunk",
+            title: sre.doc.str_at(f, "title") ?? fail bad, source_ref: sre.doc.str_at(f, "source_ref") ?? fail bad, content: sre.doc.str_at(f, "content") ?? fail bad,
+        })
+    }
+    out
+}
+
+priv fn is_part(s: str) -> bool {
+    s.len() >= 1 && s.len() <= 100 && s.byte(0) != '-' && sre.vocabulary.all(s, { c => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' })
+}
+
+test "service terms point to the resource field and quote hyphens" {
+    assert service_terms("service.name:checkout-api AND level:error") == "resource.service.name:\"checkout-api\" AND level:error"
+    assert service_terms("resource.service.name:\"a b\" (service.name:pay)") == "resource.service.name:\"a b\" (resource.service.name:pay)"
+    assert service_terms("my.service.name:x") == "my.service.name:x"
+}

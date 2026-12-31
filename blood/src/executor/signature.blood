@@ -1,0 +1,48 @@
+/// The gateway's signature on every operation request.
+///
+/// `v1` is HMAC-SHA256 over the method, the path, the `Idempotency-Key`, the SHA-256 of the body
+/// and a Unix timestamp. The window bounds a captured request; inside it, the journal makes a
+/// re-sent request replay its stored result instead of running again.
+namespace sre.executor
+
+priv const MIN_KEY_LENGTH: u64 = 32
+
+/// The configured key, or `None` when it is absent, a placeholder or too short.
+priv fn usable_key(value: str) -> Option<str> {
+    if !sre.json.sized(value, MIN_KEY_LENGTH, std.u64.MAX) || value.contains("<") || value.contains(">") { return .None }
+    .Some(value.clone())
+}
+
+priv fn sign(key: str, method: str, path: str, idempotency_key: str, body: [u8], timestamp: str) -> str {
+    let digest = std.enc.hex_32(std.crypto.sha256(body))
+    let message = "$method\n$path\n$idempotency_key\n$digest\n$timestamp"
+    "v1=${std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(key), std.bytes.of_str(message)))}"
+}
+
+/// The public code that rejects the request, or `None` when the signature holds.
+priv fn rejection(key: str, window: f64, path: str, idempotency_key: str, body: [u8], timestamp: str, signature: str) -> Option<str>
+    needs { std.sys.Clock } {
+    if timestamp.is_empty() || signature.is_empty() { return .Some("signature_missing") }
+    if !sre.vocabulary.all(timestamp, { c => c >= '0' && c <= '9' }) { return .Some("signature_invalid") }
+    let at = std.num.parse_f64(timestamp) catch { _ => return .Some("signature_invalid") }
+    let now = std.time.wall_ns().to_f64() / 1_000_000_000.0
+    let apart = if now > at { now - at } else { at - now }
+    if apart > window { return .Some("signature_expired") }
+    if !std.crypto.ct_eq(sign(key, "POST", path, idempotency_key, body, timestamp), signature) { return .Some("signature_invalid") }
+    .None
+}
+
+priv fn rejection_message(code: str) -> str {
+    match code {
+        "signature_missing" => "X-Executor-Timestamp and X-Executor-Signature are required"
+        "signature_expired" => "the signature timestamp is outside the accepted window"
+        _ => "the signature does not cover this method, path, key and body"
+    }
+}
+
+test "a placeholder or a short key is no key" {
+    assert usable_key("") is .None
+    assert usable_key("<replace-with-a-long-random-value-here>") is .None
+    assert usable_key("0123456789012345678901234567890") is .None
+    assert usable_key("01234567890123456789012345678901") is .Some(_)
+}

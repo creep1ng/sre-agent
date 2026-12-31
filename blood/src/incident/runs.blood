@@ -1,0 +1,213 @@
+/// Starting runs and delivering human commands to them.
+namespace sre.incident
+
+/// 8 to 200 characters without white space.
+priv fn is_run_key(s: str) -> bool {
+    sre.json.sized(s, 8, 200) && sre.vocabulary.all(s, { c => c != ' ' && !(c >= 9 && c <= 13) && !(c >= 28 && c <= 31) })
+}
+
+priv fn json_body(req: http.Request) -> std.json.Value { sre.json.parse(req.body_bytes()) ?? .Null }
+
+/// A rejected transition as the run routes word it.
+priv fn start_refusal(r: Rejection) -> sre.gate.Refused {
+    match r {
+        .IncidentNotFound => incident_not_found()
+        .RunNotFound => run_not_found()
+        _ => sre.gate.refusal(409, "run_conflict", "The request conflicts with the current state of the run.").stop()
+    }
+}
+
+priv fn start(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, sre.Background, Flow, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { sre.gate.Refused, sql.Error, Unreadable } {
+    let (incident_id, _) = path_ids(req, false)?
+    let key = req.header("idempotency-key") ?? ""
+    let body = json_body(req)
+    let objective = sre.doc.str_at(body, "objective") ?? ""
+    let resume = sre.doc.get(body, "resume_from_run_id") ?? .Null
+    if !is_run_key(key) || (try sre.json.closed(body, ["workflow_version", "objective", "resume_from_run_id"])).is_err()
+        || sre.doc.str_at(body, "workflow_version") != .Some(WORKFLOW_VERSION.clone()) || objective_transition(objective) is .None
+        || !(resume is .Null || is_run_id(sre.doc.str_at(body, "resume_from_run_id") ?? "")) { fail invalid() }
+    let a = admit(mut c, req, "run.start", "The principal is not authorized to start runs on this workflow.")?
+    if resume is .Str(run_id) {
+        // Resuming reads: the run keeps its identity, and commands drive it further.
+        let _ = existing(incident_id)?
+        let .Some((run, last)) = consistent_run(run_id, incident_id)? else { fail run_not_found() }
+        return http.Response.json(200, project_run_state(run, last)?)
+    }
+    let human = a.caller.principal.kind == "human"
+    let request = RunStart {
+        command_id: key,
+        incident_id: incident_id.clone(),
+        objective: objective.clone(),
+        actor: if human { "human" } else { "agent" },
+        actor_reference: if human { .Some(Actor { principal_id: a.caller.principal.principal_id.clone() }) } else { .None },
+    }
+    let m = at_now()
+    let done = try { sql.tx { mut tx => provide { sql.InTx(tx.id()) } { start_run(request, m)? } }? } catch {
+        Rejected { why } => fail start_refusal(why)
+        e => fail e
+    }
+    let run = done.run.clone()
+    let last = done.last_sequence
+    if objective == "investigate" {
+        // The answer reflects how the dispatch left the run, as a poll after it would.
+        sre.investigation.dispatch(incident_id, run.run_id)
+        let .Some((now, sequence)) = consistent_run(run.run_id, incident_id)? else { fail run_not_found() }
+        run = now
+        last = sequence
+    }
+    http.Response.json(if done.replayed { 200 } else { 201 }, project_run_state(run, last)?)
+}
+
+/// The action that authorizes each command. The route resolves it; a body never expands it.
+priv fn command_action(command: str) -> Option<str> {
+    match command {
+        "approve_mitigation" | "reject_mitigation" | "close_incident" => .Some("run.approve")
+        "request_changes" | "propose_disposition" | "escalate" | "cancel_run" | "verification_passed" | "verification_failed" => .Some("run.command")
+        _ => .None
+    }
+}
+
+/// The transition a command names and the outcome it records. `escalate` and `cancel_run` move
+/// nothing in this workflow version, so they are refused by name.
+priv fn resolve(command: str, disposition: str) -> (str, Option<str>) fails { Rejected } {
+    match command {
+        "approve_mitigation" => ("apply_mitigation", .Some("approve"))
+        "reject_mitigation" => ("reject_mitigation", .Some("reject"))
+        "request_changes" => ("reject_mitigation", .Some("request_changes"))
+        "verification_passed" => ("verification_passed", .Some("stable"))
+        "verification_failed" => ("verification_failed", .Some("not_stable"))
+        "close_incident" => ("close_incident", .None)
+        "propose_disposition" => ("triage_$disposition", .Some(disposition.clone()))
+        _ => fail Rejected { why: .InvalidTransition }
+    }
+}
+
+/// A human command as the contract states it: named, attributable, with the version reviewed.
+pub struct HumanCommand {
+    pub name: str
+    pub action: str
+    pub disposition: str
+    pub comment: Option<str>
+    pub expected_version: Option<i64>
+    pub turn_id: Option<str>
+    pub principal_id: str
+    pub display_name: Option<str>
+}
+
+pub fn parse_command(body: std.json.Value) -> HumanCommand fails { sre.json.Invalid } {
+    sre.json.closed(body, ["command", "actor", "actor_reference", "turn_id", "disposition", "comment", "authorization", "expected_incident_version"])?
+    let bad = sre.json.Invalid {}
+    let name = sre.json.text(body, "command")?
+    let action = command_action(name) ?? fail bad
+    let versioned = sre.json.one_of(name, ["approve_mitigation", "reject_mitigation", "request_changes"])
+    let required = sre.json.one_of(name, ["verification_passed", "verification_failed", "close_incident"])
+    let version: Option<i64> = .None
+    if sre.doc.has(body, "expected_incident_version") {
+        version = sre.doc.int_at(body, "expected_incident_version")
+        if !(versioned || required) || version is .None || (version ?? 0) < 0 { fail bad }
+    } else if required { fail bad }
+    if sre.json.text(body, "actor")? != "human" { fail bad }
+    let who = sre.doc.get(body, "actor_reference") ?? .Null
+    sre.json.closed(who, ["reference_version", "principal_id", "display_name"])?
+    let display_name = sre.json.opt_text(who, "display_name")?
+    let principal_id = sre.json.text(who, "principal_id")?
+    if sre.json.text(who, "reference_version")? != "1.0.0" || !sre.vocabulary.is_identifier(principal_id) || !sre.json.sized(display_name ?? "", 0, 200) { fail bad }
+    let disposition = sre.json.opt_text(body, "disposition")?
+    if name == "propose_disposition" { if !sre.json.one_of(disposition ?? "", ["dismiss", "link", "declare"]) { fail bad } } else if disposition is .Some(_) { fail bad }
+    let comment = sre.json.opt_text(body, "comment")?
+    let turn_id = sre.json.opt_text(body, "turn_id")?
+    if !sre.json.sized(comment ?? "", 0, 2000) || (turn_id is .Some(t) && !tagged(t, "turn_", 8, 32)) { fail bad }
+    // The body may assert its authorization; it may never disagree with it, and closing must.
+    match sre.doc.get(body, "authorization") {
+        .None | .Some(.Null) => if name == "close_incident" { fail bad }
+        .Some(claim) => {
+            sre.json.closed(claim, ["action", "resource"])?
+            let resource = sre.doc.get(claim, "resource") ?? .Null
+            sre.json.closed(resource, ["type", "id"])?
+            if sre.json.text(claim, "action")? != action || sre.json.text(resource, "type")? != "incident_workflow" || sre.json.text(resource, "id")? != WORKFLOW_ID { fail bad }
+        }
+    }
+    HumanCommand { name, action, disposition: disposition ?? "", comment, expected_version: version, turn_id, principal_id, display_name }
+}
+
+priv const NO_COMMAND: str = "The principal is not authorized to send this command."
+
+priv fn command(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, sre.Background, Flow, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sre.gate.Refused, sql.Error, Unreadable } {
+    let (incident_id, run_id) = path_ids(req, true)?
+    let key = req.header("idempotency-key") ?? ""
+    if !is_run_key(key) { fail invalid() }
+    let h = parse_command(json_body(req)) catch { _ => fail invalid() }
+    let a = admit(mut c, req, h.action, NO_COMMAND)?
+    deliver(a.caller.principal, c.request_id, incident_id, run_id, h, key, .None)?
+}
+
+/// Delivers a command from a linked chat as the human the link names: the link stands in for the
+/// credential, and everything after it is the console's path.
+pub fn send_linked(principal_id: str, channel: str, incident_id: str, run_id: str, body: std.json.Value, key: str) -> sre.gate.Ended
+    needs { sql.Db, sre.Runtime, sre.Background, Flow, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    let call = sre.gate.Call.open(sre.gate.new_id()?)
+    let outcome: Result<http.Response, sre.gate.Refusal> = try {
+        if !sre.vocabulary.is_identifier(incident_id) || !is_run_id(run_id) || !is_run_key(key) { fail invalid() }
+        let h = parse_command(body) catch { _ => fail invalid() }
+        let refusals = denied(NO_COMMAND)
+        let .Some(principal) = sre.gate.find_principal(principal_id)? else { fail refusals.unauthenticated.clone().stop() }
+        let caller = sre.gate.Caller { principal, credential_id: "chat_link_$channel", authenticated_at: sre.time.now() }
+        let a = call.admit_as(caller, on_workflow(h.action), refusals)?
+        .Ok(deliver(a.caller.principal, call.request_id, incident_id, run_id, h, key, .Some(channel.clone()))?)
+    } catch {
+        sre.gate.Refused { why } => .Err(why)
+        Unreadable.Unsupported => .Err(invalid().why)
+        _ => .Err(unavailable())
+    }
+    call.end(move outcome).1
+}
+
+/// Delivers a command as the human it names. `channel` says where they decided, when not the
+/// console or the API.
+pub fn deliver(principal: sre.gate.Principal, request_id: str, incident_id: str, run_id: str, h: HumanCommand, key: str, channel: Option<str>) -> http.Response
+    needs { sql.Db, sre.Runtime, sre.Background, Flow, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sre.gate.Refused, sql.Error, Unreadable } {
+    // An agent credential holding the action still cannot sign a human command.
+    if principal.kind != "human" || h.principal_id != principal.principal_id {
+        fail sre.gate.refusal(403, "actor_attribution_mismatch", "Actor attribution must match the authenticated principal.").stop()
+    }
+    let who = Actor { principal_id: principal.principal_id.clone(), display_name: h.display_name.clone() }
+    let (transition_id, outcome) = resolve(h.name, h.disposition) catch { Rejected { why } => fail command_refusal(why) }
+    let inputs = std.json.object()
+    if channel is .Some(name) { inputs.push("channel", sre.doc.text(name)) }
+    if h.comment is .Some(text) { inputs.push("comment", sre.doc.text(text)) }
+    let c = Command {
+        command_id: key.clone(), incident_id: incident_id.clone(), run_id: run_id.clone(), transition_id, actor: "human", actor_reference: .Some(who.clone()),
+        outcome, approval: h.name == "approve_mitigation" || h.name == "close_incident", expected_version: h.expected_version, turn_id: h.turn_id.clone(),
+        inputs: if channel is .None && h.comment is .None { .Null } else { inputs.finish() },
+    }
+    if h.name == "approve_mitigation" {
+        // Checked, then run, before anything moves: verifying means it ran.
+        c.execution = sre.execution.run(incident_id, run_id, h.expected_version, request_id) catch {
+            sre.execution.NotRun { status, code, message, .. } => {
+                // Nothing moved; the run's timeline still says why, and the answer stands.
+                let _told = try { sql.tx { mut tx => provide { sql.InTx(tx.id()) } { record_refusal(incident_id, run_id, who, code, request_id, status == 403)? } }? } catch { _ => std.sys.Stdio.eprintln("the refused approval could not be recorded") }
+                fail sre.gate.by_status(status, code, message).stop()
+            }
+            Rejected { why } => fail command_refusal(why)
+            _ => fail unavailable().stop()
+        }
+    }
+    let m = at_now()
+    let done = try { sql.tx { mut tx => provide { sql.InTx(tx.id()) } { execute(c, m)? } }? } catch { Rejected { why } => fail command_refusal(why), e => fail e }
+    if c.execution is .Some(_) { sre.Background.submit(.Verify { incident_id: incident_id.clone(), run_id: run_id.clone() }) }
+    if h.name == "verification_passed" { sre.Background.submit(.Draft { incident_id: incident_id.clone() }) }
+    if h.name == "verification_failed" { sre.Background.submit(.Reinvestigate { incident_id: incident_id.clone() }) }
+    http.Response.json(202, project_run_state(done.run, done.last_sequence)?)
+}
+
+priv fn command_refusal(r: Rejection) -> sre.gate.Refused {
+    match r {
+        .IncidentNotFound => incident_not_found()
+        .RunNotFound => run_not_found()
+        .MissingVersion => invalid()
+        .Precondition => sre.gate.refusal(409, "precondition_failed", "The incident does not meet the command's workflow precondition.").stop()
+        _ => sre.gate.refusal(409, "run_conflict", "The command is not permitted from the run's current state.").stop()
+    }
+}

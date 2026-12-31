@@ -1,0 +1,121 @@
+/// Instants as a person reads them, in the chat's time zone.
+namespace sre.chat
+
+/// Where and how this gateway's messages read: the zone's name and the console's address.
+pub struct Look { pub zone: str, pub console: str }
+
+/// An instant with the UTC offset it was written in, which its printed form keeps.
+@derive(Copy)
+pub struct Moment { pub at: sre.time.Ts, pub offset: i64 }
+
+priv fn at_utc(at: sre.time.Ts) -> Moment { Moment { at, offset: 0 } }
+
+pub fn Moment.isoformat(m: Moment) -> str {
+    let local = sre.time.Ts { micros: m.at.micros + m.offset * 1_000_000 }.iso()
+    let size = if m.offset < 0 { -m.offset } else { m.offset }
+    let zone = "${if m.offset < 0 { "-" } else { "+" }}${pad2(size / 3600)}:${pad2(size / 60 % 60)}"
+    if size % 60 > 0 { zone.push(":${pad2(size % 60)}") }
+    "${local[0..local.len() - 1]}$zone"
+}
+
+pub fn Moment.minus_a_day(m: Moment) -> Moment { Moment { at: m.at.plus_seconds(-86_400), offset: m.offset } }
+
+/// An ISO instant with its zone; one without a zone names no instant.
+priv fn moment(s: str) -> Option<Moment> {
+    if s.len() < 17 { return .None }
+    let body = s.clone()
+    let offset: i64 = 0
+    if s.ends_with("Z") || s.ends_with("z") { body = s[0..s.len() - 1].clone() } else {
+        let cut = s.len()
+        for i in 11..s.len() { if s.byte(i) == '+' || s.byte(i) == '-' { cut = i } }
+        if cut == s.len() { return .None }
+        body = s[0..cut].clone()
+        let parts = s[cut + 1..].clone().replace(":", "")
+        if parts.len() != 2 && parts.len() != 4 { return .None }
+        if !sre.vocabulary.all(parts, { c => c >= '0' && c <= '9' }) { return .None }
+        let hours = std.num.parse_i64(parts[0..2]) catch { _ => return .None }
+        let minutes = if parts.len() == 4 { std.num.parse_i64(parts[2..4]) catch { _ => return .None } } else { 0 }
+        if hours > 23 || minutes > 59 { return .None }
+        offset = (hours * 3600 + minutes * 60) * (if s.byte(cut) == '-' { -1 } else { 1 })
+    }
+    if body.len() == 16 { body.push(":00") }
+    let local = sre.time.parse("${body}Z") catch { _ => return .None }
+    .Some(Moment { at: local.plus_seconds(-offset), offset })
+}
+
+priv fn pad2(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The zone `name`, or a failure named as the reason the outbox keeps.
+priv fn zone(name: str) -> time.TimeZone needs { std.sys.Fs } fails { Broken } {
+    if name == "UTC" { return time.TimeZone.utc() }
+    time.load_system(name) catch { _ => fail Broken { kind: "ZoneInfoNotFoundError" } }
+}
+
+priv fn local_time(z: time.TimeZone, at: sre.time.Ts) -> std.time.DateTime {
+    z.date_time_at(std.time.Timestamp { ns: at.micros * 1000 })
+}
+
+/// `13:46`
+priv fn hour_minute(t: std.time.DateTime) -> str { "${pad2(t.time.hour.to_i64())}:${pad2(t.time.minute.to_i64())}" }
+
+/// `31/12 13:46`
+priv fn day_hour(t: std.time.DateTime) -> str { "${pad2(t.date.day.to_i64())}/${pad2(t.date.month.to_i64())} ${hour_minute(t)}" }
+
+/// `at` in the chat's zone, labelled with its offset: `13:46 UTC-5`, `2026-12-31 18:46 UTC`.
+priv fn clock(look: Look, at: sre.time.Ts, dated: bool) -> str needs { std.sys.Fs } fails { Broken } {
+    let z = zone(look.zone)?
+    let t = local_time(z, at)
+    let minutes = std.i64.div_floor(z.offset_at(std.i64.div_floor(at.micros, 1_000_000)).offset_secs.to_i64(), 60)
+    let size = if minutes < 0 { -minutes } else { minutes }
+    let out = if dated { "${t.date.year}-${pad2(t.date.month.to_i64())}-${pad2(t.date.day.to_i64())} " } else { "" }
+    out.push("${hour_minute(t)} UTC")
+    if minutes != 0 {
+        out.push("${if minutes < 0 { "-" } else { "+" }}${size / 60}")
+        if size % 60 > 0 { out.push(":${pad2(size % 60)}") }
+    }
+    out
+}
+
+/// The latest `hour` o'clock of the zone's current day, once it has passed.
+priv fn due_today(z: time.TimeZone, hour: i64, now: sre.time.Ts) -> Option<sre.time.Ts> {
+    let secs = std.i64.div_floor(now.micros, 1_000_000)
+    let offset = z.offset_at(secs).offset_secs.to_i64()
+    let wall = secs + offset
+    let due = std.i64.div_floor(wall, 86_400) * 86_400 + hour * 3600
+    if wall < due { return .None }
+    let at_due = match z.resolve_local(due) {
+        .Unique(info) => info.offset_secs.to_i64()
+        // The hour that happens twice: the pass the clock is in now.
+        .Ambiguous { earlier, later } => if offset == later.offset_secs.to_i64() { offset } else { earlier.offset_secs.to_i64() }
+        .Gap { before, .. } => before.offset_secs.to_i64()
+    }
+    .Some(sre.time.Ts { micros: (due - at_due) * 1_000_000 })
+}
+
+/// `n / d` to the nearest whole, a half going to the even neighbour.
+priv fn rounded(n: i64, d: i64) -> i64 {
+    let q = std.i64.div_floor(n, d)
+    let twice = std.i64.rem_floor(n, d) * 2
+    if twice > d || (twice == d && std.i64.rem_floor(q, 2) == 1) { q + 1 } else { q }
+}
+
+priv fn shown(s: str) -> str { match moment(s) { .Some(m) => m.isoformat(), .None => "none" } }
+priv fn at(s: str) -> sre.time.Ts { sre.time.parse(s) ?? sre.time.Ts { micros: 0 } }
+
+test "an instant keeps the offset it was written in" {
+    assert shown("2026-12-01T08:00:00-05:00") == "2026-12-01T08:00:00-05:00"
+    assert shown("2026-12-01T08:00Z") == "2026-12-01T08:00:00+00:00"
+    assert shown("2026-12-01 08:00:00.5+0530") == "2026-12-01T08:00:00.500000+05:30"
+    assert shown("2026-12-01T08:00:00") == "none" && shown("tomorrow") == "none" && shown("2026-13-01T08:00:00Z") == "none"
+}
+
+test "a half goes to the even neighbour" {
+    assert rounded(90, 60) == 2 && rounded(150, 60) == 2 && rounded(151, 60) == 3 && rounded(0, 60) == 0
+}
+
+test "the digest is due once its hour has passed in its zone" {
+    let z = time.TimeZone.fixed(-18_000, "-05")
+    assert due_today(z, 8, at("2026-12-31T12:59:59Z")) is .None
+    assert due_today(z, 8, at("2026-12-31T13:00:00Z")) == .Some(at("2026-12-31T13:00:00Z"))
+    assert due_today(z, 8, at("2027-01-01T04:30:00Z")) == .Some(at("2026-12-31T13:00:00Z"))
+}

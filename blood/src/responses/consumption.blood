@@ -1,0 +1,131 @@
+/// What one answer cost, as the provider reported it. Money stays decimal text end to end.
+namespace sre.responses
+
+@derive(std.Json, Eq)
+pub struct Pricing { pub observed_at: str, pub price_version: str }
+
+/// `complete` has every member, `partial` some, `absent` and `unavailable` none: the provider
+/// reported nothing, or something that cannot be trusted.
+@derive(std.Json, Eq)
+pub struct Consumption {
+    pub availability: str
+    pub source: str = "openrouter"
+    pub input_tokens: Option<i64> = .None
+    pub output_tokens: Option<i64> = .None
+    pub total_tokens: Option<i64> = .None
+    pub billed_usd: Option<str> = .None
+    pub currency: Option<str> = .None
+    pub precision: Option<str> = .None
+    pub pricing_context: Option<Pricing> = .None
+}
+
+priv const MAX_BILLED_LENGTH: i64 = 64
+
+pub fn no_consumption(availability: str) -> Consumption { Consumption { availability: availability.clone() } }
+
+/// Whether the provider did work: any token, or any money.
+pub fn Consumption.charged(c: Consumption) -> bool {
+    if (c.input_tokens ?? 0) > 0 || (c.output_tokens ?? 0) > 0 || (c.total_tokens ?? 0) > 0 { return true }
+    match Dec.parse(c.billed_usd ?? "0") { .Some(d) => !d.is_zero(), .None => false }
+}
+
+/// One reported member: its value, whether it was reported at all, and whether it was unusable.
+priv struct Reported<T> { value: Option<T>, present: bool, invalid: bool }
+
+/// A count under any of its names; two names must agree.
+priv fn count(usage: std.json.Value, names: [str]) -> Reported<i64> {
+    let out = Reported<i64> { value: .None, present: false, invalid: false }
+    for name in names {
+        let .Some(v) = sre.json.member(usage, name) else { continue }
+        let n: Option<i64> = match v {
+            .Number(n) if is_whole(n) => (try std.num.parse_i64(n.text)).ok()
+            _ => .None
+        }
+        let bad = n is .None || (n ?? 0) < 0 || (out.present && out.value != n)
+        out = Reported<i64> { value: n, present: true, invalid: out.invalid || bad }
+    }
+    if out.invalid { out.value = .None }
+    out
+}
+
+/// The billed amount in plain digits; negative, non-finite or overlong ones are unusable.
+priv fn amount(usage: std.json.Value) -> Reported<str> {
+    let unusable = Reported<str> { value: .None, present: true, invalid: true }
+    let text = match sre.json.member(usage, "cost") {
+        .None => return Reported<str> { value: .None, present: false, invalid: false }
+        .Some(.Number(n)) => n.text.clone()
+        .Some(.Str(s)) => s.clone()
+        _ => return unusable
+    }
+    let .Some(d) = Dec.parse(text) else { return unusable }
+    if d.negative { return unusable }
+    let digits = d.length().to_i64()
+    let whole = digits + d.exponent
+    let length = if d.exponent >= 0 { whole } else if whole > 0 { digits + 1 } else { 2 - whole + digits }
+    if length > MAX_BILLED_LENGTH { return unusable }
+    Reported<str> { value: .Some(d.text()), present: true, invalid: false }
+}
+
+/// The consumption an answer's `usage` and `created_at` report.
+pub fn consumption_of(body: std.json.Value) -> Consumption {
+    let usage = match sre.json.member(body, "usage") {
+        .None | .Some(.Null) => return no_consumption("absent")
+        .Some(v) => v
+    }
+    let .Object { keys, .. } = usage else { return no_consumption("unavailable") }
+    let input = count(usage, ["input_tokens", "prompt_tokens"])
+    let output = count(usage, ["output_tokens", "completion_tokens"])
+    let total = count(usage, ["total_tokens"])
+    let billed = amount(usage)
+    let invalid = input.invalid || output.invalid || total.invalid || billed.invalid
+    if input.value is .Some(i) && output.value is .Some(o) && total.value is .Some(t) {
+        if (try i.checked_add(o)).ok() != .Some(t) {
+            total.value = .None
+            invalid = true
+        }
+    }
+    // An amount without the instant it was observed at cannot name its price version.
+    let observed: Option<str> = if billed.value is .Some(_) { instant_text(sre.json.member(body, "created_at")) } else { .None }
+    if observed is .None { billed.value = .None }
+    let reported = [input.value is .Some(_), output.value is .Some(_), total.value is .Some(_), billed.value is .Some(_)]
+    let known: u64 = 0
+    for one in reported { if one { known += 1 } }
+    if known == 0 { return no_consumption(if keys.len() > 0 { "unavailable" } else { "absent" }) }
+    Consumption {
+        availability: if known == 4 && !invalid { "complete" } else { "partial" },
+        input_tokens: input.value,
+        output_tokens: output.value,
+        total_tokens: total.value,
+        billed_usd: billed.value.clone(),
+        currency: if observed is .Some(_) { .Some("USD") } else { .None },
+        precision: if observed is .Some(_) { .Some("exact") } else { .None },
+        pricing_context: match observed {
+            .Some(at) => .Some(Pricing { observed_at: at.clone(), price_version: "openrouter:$at" })
+            .None => .None
+        },
+    }
+}
+
+/// The consumption of an answer that failed: one that reports nothing is unavailable, not absent.
+pub fn failed_consumption(body: Option<std.json.Value>) -> Consumption {
+    let .Some(v) = body else { return no_consumption("unavailable") }
+    if !(v is .Object { .. }) { return no_consumption("unavailable") }
+    let c = consumption_of(v)
+    if c.availability == "absent" { no_consumption("unavailable") } else { c }
+}
+
+test "each availability follows from what was reported" {
+    let cases = [
+        (r#"{}"#, "absent"), (r#"{"usage":{}}"#, "absent"), (r#"{"usage":[]}"#, "unavailable"),
+        (r#"{"usage":{"other":1}}"#, "unavailable"), (r#"{"usage":{"total_tokens":true}}"#, "unavailable"),
+        (r#"{"usage":{"input_tokens":1,"prompt_tokens":2}}"#, "unavailable"),
+        (r#"{"usage":{"input_tokens":1}}"#, "partial"),
+        (r#"{"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":4,"cost":0.1},"created_at":1}"#, "partial"),
+        (r#"{"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3,"cost":0.0012300},"created_at":1}"#, "complete"),
+        (r#"{"usage":{"cost":0.1}}"#, "unavailable"), (r#"{"usage":{"cost":"-0"},"created_at":1}"#, "unavailable"),
+    ]
+    for c in cases {
+        let got = consumption_of(sre.json.parse(c.0) ?? std.json.Value.Null)
+        assert got.availability == c.1
+    }
+}

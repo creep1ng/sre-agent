@@ -1,0 +1,261 @@
+/// The two container operations: validate everything, write once, verify, report.
+///
+/// A rollback creates the replacement before it touches the running container, so a bad image or
+/// configuration fails with nothing changed. If the replacement does not come up healthy, the old
+/// container gets its name back and is started again: the service is never left without one.
+namespace sre.executor
+
+priv const COMPOSE: str = "com.docker.compose."
+priv const EXECUTION_LABEL: str = "io.sre-agent.deploy-executor.execution"
+
+/// One accepted request on its way to run, as the journal keeps it.
+pub struct Execution {
+    pub binding: str
+    pub payload_digest: str
+    pub id: str
+    pub operation: str
+    pub service: str
+    pub parameters: std.json.Value
+    pub at: str
+}
+
+pub struct Outcome { pub name: str, pub before: std.json.Value, pub after: std.json.Value }
+
+priv fn parameter(e: Execution, name: str) -> str { sre.json.spelled(sre.json.member(e.parameters, name) ?? std.json.Value.Null) }
+
+/// The journal record of this execution, before the members of its kind.
+priv fn record_of(e: Execution, kind: str) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    o.push("kind", text(kind))
+    o.push("binding", text(e.binding))
+    o.push("payload_digest", text(e.payload_digest))
+    o.push("execution_id", text(e.id))
+    o.push("operation", text(e.operation))
+    o.push("service", text(e.service))
+    o.push("parameters", e.parameters)
+    o
+}
+
+/// Binds the key: from here on a replay never runs the operation again.
+priv fn intend(e: Execution) needs { Journal } fails { Fault } {
+    let o = record_of(e, "intent")
+    o.push("requested_at", text(e.at))
+    Journal.append(o.finish())?
+}
+
+/// What the contract shows of a container.
+priv fn container_view(inspect: std.json.Value) -> std.json.Value fails { Fault } {
+    let state = section(inspect, "State")?
+    let name = sre.json.spelled(need(inspect, "Name")?)
+    while name.starts_with("/") { name = name[1..].clone() }
+    let o = std.json.object()
+    o.push("container_id", need(inspect, "Id")?)
+    o.push("name", .Str(name))
+    o.push("image", need(need(inspect, "Config")?, "Image")?)
+    o.push("state", field(state, "Status")?)
+    let health = section(state, "Health") catch { _ => std.json.Value.Null }
+    o.push("health", if health.is_object() { field(health, "Status")? } else { std.json.Value.Null })
+    o.push("started_at", field(state, "StartedAt")?)
+    o.finish()
+}
+
+/// The one container of the service, inspected; 409 when there is none or several.
+priv fn find_container(c: Settings, s: Service) -> std.json.Value needs { http.Client, Desk } fails { Fault } {
+    let project = match s.compose_project { .Some(p) => p.clone(), .None => own_project(c)? }
+    let labels = [("${COMPOSE}project", project.clone()), ("${COMPOSE}service", s.compose_service.clone())]
+    let rows: Vec<std.json.Value> = []
+    for row in list_containers(c.docker_url, labels)? {
+        let oneoff = field(section(row, "Labels")?, "${COMPOSE}oneoff")?
+        if !is_text(oneoff, "True") { rows.push(row.clone()) }
+    }
+    if rows.is_empty() { fail stop(409, "container_not_found", "no container runs '${s.service}' in '$project'") }
+    if rows.len() > 1 { fail stop(409, "service_ambiguous", "'${s.service}' has ${rows.len()} containers") }
+    inspect_container(c.docker_url, sre.json.spelled(need(rows[0], "Id")?))?
+}
+
+/// The Compose project this process runs in, read once from its own container.
+priv fn own_project(c: Settings) -> str needs { http.Client, Desk } fails { Fault } {
+    if Desk.project() is .Some(known) { return known }
+    if c.own_container.is_empty() { fail stop(409, "container_not_found", "the executor's project is unknown") }
+    let own = inspect_container(c.docker_url, c.own_container)?
+    let project = sre.json.spelled(need(section(need(own, "Config")?, "Labels")?, "${COMPOSE}project")?)
+    Desk.keep_project(project)
+    project
+}
+
+priv fn available_tags(c: Settings, s: Service) -> Vec<str> needs { http.Client } fails { Fault } {
+    match s.image_repository { .Some(r) => list_image_tags(c.docker_url, r)?, .None => [] }
+}
+
+priv fn restart(c: Settings, s: Service, e: Execution) -> Outcome
+    needs { http.Client, Desk, Journal, std.sys.Clock } fails { Fault } {
+    let before = find_container(c, s)?
+    intend(e)?
+    let id = sre.json.spelled(need(before, "Id")?)
+    restart_container(c.docker_url, id)?
+    let after = settled(c, id)?
+    Outcome { name: "restarted", before: container_view(before)?, after: container_view(after)? }
+}
+
+priv fn rollback(c: Settings, s: Service, e: Execution) -> Outcome
+    needs { http.Client, Desk, Journal, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    let before = find_container(c, s)?
+    let target = "${s.image_repository ?? ""}:${parameter(e, "to_tag")}"
+    let image = inspect_image(c.docker_url, target) catch {
+        Fault.NotFound => fail stop(422, "image_tag_unknown", "$target is not present in the local image store")
+        other => fail other
+    }
+    let old_image = need(before, "Image")?
+    let image_id = need(image, "Id")?
+    if same(old_image, image_id) && sre.json.truthy(field(section(before, "State")?, "Running")?) {
+        return Outcome { name: "already_at_target", before: container_view(before)?, after: container_view(before)? }
+    }
+    let name = sre.json.spelled(need(before, "Name")?)
+    while name.starts_with("/") { name = name[1..].clone() }
+    let inherited = section(inspect_image(c.docker_url, sre.json.spelled(old_image))?, "Config")?
+    intend(e)?
+    let old_id = sre.json.spelled(need(before, "Id")?)
+    let new_id = create_container(c.docker_url, "$name.next", replacement(before, inherited, target, sre.json.spelled(image_id), e.id)?)?
+    let after = swap(c, old_id, new_id, name) catch { _ => {
+        recover(c, old_id, new_id, name)
+        fail stop(502, "execution_failed", "$target did not come up; the previous container is back")
+    } }
+    remove_container(c.docker_url, old_id)?
+    Outcome { name: "rolled_back", before: container_view(before)?, after: container_view(after)? }
+}
+
+priv fn swap(c: Settings, old_id: str, new_id: str, name: str) -> std.json.Value
+    needs { http.Client, std.sys.Clock } fails { Fault } {
+    stop_container(c.docker_url, old_id)?
+    rename_container(c.docker_url, old_id, "$name.previous")?
+    rename_container(c.docker_url, new_id, name)?
+    start_container(c.docker_url, new_id)?
+    settled(c, new_id)?
+}
+
+/// Best effort: a failed step is logged and the next one still runs.
+priv fn recover(c: Settings, old_id: str, new_id: str, name: str) needs { http.Client, std.sys.Stdio } {
+    let steps = [
+        try stop_container(c.docker_url, new_id),
+        try remove_container(c.docker_url, new_id),
+        try rename_container(c.docker_url, old_id, name),
+        try start_container(c.docker_url, old_id),
+    ]
+    for step in steps { if step is .Err(_) { std.sys.Stdio.eprintln("rollback recovery step failed for $name") } }
+}
+
+/// Running, and healthy when the image declares a healthcheck, within the settle window.
+priv fn settled(c: Settings, id: str) -> std.json.Value needs { http.Client, std.sys.Clock } fails { Fault } {
+    let deadline = std.sys.Clock.now() + (c.settle * 1_000_000_000.0).to_u64()
+    loop {
+        let inspect = inspect_container(c.docker_url, id)?
+        let state = section(inspect, "State")?
+        let status = field(state, "Status")?
+        let health = field(section(state, "Health")?, "Status")?
+        if sre.json.truthy(field(state, "Running")?) && (health.is_null() || is_text(health, "healthy")) { return inspect }
+        if is_text(status, "exited") || is_text(status, "dead") || std.sys.Clock.now() > deadline {
+            fail stop(502, "execution_failed", "container is ${sre.json.spelled(status)}, health ${sre.json.spelled(health)}")
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
+/// The container's own configuration with the target image, nothing else.
+///
+/// The daemon merges an image's environment, command, ports, volumes and healthcheck into every
+/// container created from it. Those values belong to the image being replaced, so they are dropped
+/// and the target image supplies its own; what the operator declared on the container stays.
+priv fn replacement(inspect: std.json.Value, inherited: std.json.Value, image: str, image_id: str, execution_id: str) -> std.json.Value fails { Fault } {
+    let config = std.json.object().finish()
+    let .Object { keys, values } = need(inspect, "Config")? else { fail Fault.Crash }
+    for i in 0..keys.len() {
+        let key = keys.get(i).clone()
+        let value = values.get(i).clone()
+        match key {
+            "Hostname" | "Image" => {}
+            "Env" => {
+                let kept: Vec<std.json.Value> = []
+                let from_image = items(inherited, "Env")?
+                for item in listed(value)? { if !holds(from_image, item) { kept.push(item.clone()) } }
+                config = with(config, key, list(kept))
+            }
+            "Labels" => config = with(config, key, own_labels(value, section(inherited, "Labels")?)?)
+            _ => if !same(value, sre.json.member(inherited, key) ?? std.json.Value.Null) { config = with(config, key, value) }
+        }
+    }
+    let labels = with(section(config, "Labels")?, EXECUTION_LABEL, text(execution_id))
+    if labels.get_view("${COMPOSE}image") is .Some(_) { labels = with(labels, "${COMPOSE}image", text(image_id)) }
+    config = with(with(config, "Image", text(image)), "Labels", labels)
+    config = with(config, "HostConfig", host_config(inspect)?)
+    let networking = std.json.object()
+    networking.push("EndpointsConfig", endpoints(inspect)?)
+    with(config, "NetworkingConfig", networking.finish())
+}
+
+priv fn holds(items: Vec<std.json.Value>, wanted: std.json.Value) -> bool {
+    for item in items { if same(item, wanted) { return true } }
+    false
+}
+
+/// Compose stamps built images with its own labels; the container's Compose identity stays with
+/// the container, whatever the image says.
+priv fn own_labels(labels: std.json.Value, image_labels: std.json.Value) -> std.json.Value fails { Fault } {
+    let o = std.json.object()
+    match labels {
+        .Object { keys, values } => for i in 0..keys.len() {
+            let from_image = sre.json.member(image_labels, keys.get(i)) ?? std.json.Value.Null
+            if keys.get(i).starts_with(COMPOSE) || !same(from_image, values.get(i)) { o.push(keys.get(i), values.get(i).clone()) }
+        }
+        _ => if sre.json.truthy(labels) { fail Fault.Crash }
+    }
+    o.finish()
+}
+
+/// Anonymous volumes keep their data: they are bound by name where nothing else covers the path.
+priv fn host_config(inspect: std.json.Value) -> std.json.Value fails { Fault } {
+    let host = need(inspect, "HostConfig")?
+    let binds = items(host, "Binds")?
+    let covered: Vec<str> = []
+    for bind in binds {
+        let parts = (bind.as_str() ?? fail Fault.Crash).split(":")
+        if parts.len() > 1 { covered.push(parts[1].clone()) }
+    }
+    for mount in items(host, "Mounts")? { covered.push(sre.json.spelled(need(mount, "Target")?)) }
+    for m in items(inspect, "Mounts")? {
+        if !is_text(field(m, "Type")?, "volume") { continue }
+        let destination = sre.json.spelled(need(m, "Destination")?)
+        if covered.contains(destination) { continue }
+        let writes = m.get_view("RW") is .None || sre.json.truthy(field(m, "RW")?)
+        binds.push(.Str("${sre.json.spelled(need(m, "Name")?)}:$destination${if writes { "" } else { ":ro" }}"))
+    }
+    with(host, "Binds", list(binds))
+}
+
+/// Each network's own settings; the alias the daemon made from the old container's id is dropped.
+priv fn endpoints(inspect: std.json.Value) -> std.json.Value fails { Fault } {
+    let id = sre.json.spelled(need(inspect, "Id")?)
+    let short_id = id[0..std.num.min(12, id.len())].clone()
+    let o = std.json.object()
+    let networks = section(need(inspect, "NetworkSettings")?, "Networks")?
+    if networks is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let kept = std.json.object()
+            let aliases: Vec<std.json.Value> = []
+            for alias in items(values.get(i), "Aliases")? { if !is_text(alias, short_id) { aliases.push(alias.clone()) } }
+            if aliases.len() > 0 { kept.push("Aliases", list(aliases)) }
+            for name in ["IPAMConfig", "Links", "DriverOpts"] {
+                let value = field(values.get(i), name)?
+                if sre.json.truthy(value) { kept.push(name, value) }
+            }
+            o.push(keys.get(i), kept.finish())
+        }
+    }
+    o.finish()
+}
+
+test "a replacement keeps what the operator declared and drops what the image supplied" {
+    let inspect = sre.json.parse(r#"{"Id": "0123456789abcdef", "Config": {"Hostname": "h", "Image": "demo/probe:1.1.0", "Env": ["A=1", "PATH=/bin"], "Cmd": ["serve"], "User": "me", "Labels": {"com.docker.compose.project": "p", "com.docker.compose.image": "old", "v": "1", "own": "x"}}, "HostConfig": {"Binds": ["/a:/data"]}, "Mounts": [{"Type": "volume", "Name": "n1", "Destination": "/data"}, {"Type": "volume", "Name": "n2", "Destination": "/v", "RW": false}], "NetworkSettings": {"Networks": {"net": {"Aliases": ["0123456789ab", "probe"], "Links": null}}}}"#) ?? std.json.Value.Null
+    let inherited = sre.json.parse(r#"{"Env": ["PATH=/bin"], "Cmd": ["serve"], "Labels": {"v": "1", "com.docker.compose.project": "p"}}"#) ?? std.json.Value.Null
+    let want = r#"{"Env":["A=1"],"User":"me","Labels":{"com.docker.compose.project":"p","com.docker.compose.image":"sha256:new","own":"x","io.sre-agent.deploy-executor.execution":"exe_1"},"Image":"demo/probe:1.0.0","HostConfig":{"Binds":["/a:/data","n2:/v:ro"]},"NetworkingConfig":{"EndpointsConfig":{"net":{"Aliases":["probe"]}}}}"#
+    assert sre.json.compact(replacement(inspect, inherited, "demo/probe:1.0.0", "sha256:new", "exe_1")?) == want
+}

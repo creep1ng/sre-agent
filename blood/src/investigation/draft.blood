@@ -1,0 +1,130 @@
+/// The postmortem draft: composed from what the incident recorded, and a bounded model call that
+/// may write its narrative.
+namespace sre.investigation
+
+priv fn words(language: str, key: str) -> str {
+    let en = language == "en"
+    match key {
+        "summary" => if en { "Incident declared without a recorded alert." } else { "Incidente declarado sin alerta registrada." }
+        "impact" => if en { "Impact not recorded." } else { "Impacto no registrado." }
+        "cause" => if en { "Cause not established." } else { "Causa no establecida." }
+        "strategy" => if en { "No mitigation recorded." } else { "Sin mitigación registrada." }
+        "verification" => if en { "The service was verified stable." } else { "Se verificó que el servicio quedó estable." }
+        "check" => if en { "The service was verified stable: " } else { "Se verificó que el servicio quedó estable: " }
+        _ => if en { "The cause was not confirmed beyond the investigation's hypothesis." } else { "La causa no se confirmó más allá de la hipótesis de la investigación." }
+    }
+}
+
+priv fn quoted(v: std.json.Value, key: str, fallback: str) -> std.json.Value {
+    let s = (sre.doc.str_at(v, key) ?? "").trim().clone()
+    sre.doc.text(if s.is_empty() { fallback } else { sre.incident.cut(s, sre.incident.MAX_POSTMORTEM_TEXT) })
+}
+
+priv fn last_of(state: std.json.Value, key: str) -> std.json.Value {
+    let items = sre.doc.items_at(state, key)
+    items.retain({ i => sre.doc.is_object(i) })
+    if items.is_empty() { .Null } else { items[items.len() - 1].clone() }
+}
+
+/// The state changes in the order they happened.
+priv fn changes_of(events: Vec<sre.incident.Event>) -> Vec<sre.incident.Event> {
+    let out = events.filter({ e => sre.incident.is_named_transition(sre.doc.str_at(e.payload.value, "transition_id") ?? "") })
+    out.sort_by({ a, b => match a.occurred_at.cmp(b.occurred_at) { .Equal => a.sequence.cmp(b.sequence), other => other } })
+    out
+}
+
+/// The draft's content without a model: each section quotes the record it comes from, and the
+/// timeline cites the stored state changes.
+pub fn compose(state: std.json.Value, events: Vec<sre.incident.Event>, language: str) -> std.json.Value {
+    let hypothesis = last_of(state, "hypotheses")
+    let strategy = sre.doc.object_at(state, "mitigation_strategy")
+    let founded = sre.doc.truthy(hypothesis, "statement")
+    let cited: Vec<std.json.Value> = []
+    let approvals: Vec<std.json.Value> = []
+    for e in changes_of(events) {
+        if !sre.incident.is_event_id(e.event_id) { continue }
+        let summary = sre.incident.event_summary(e.payload.value)
+        let entry = sre.doc.object([("event_id", sre.doc.text(e.event_id)), ("description", sre.doc.text(summary))])
+        if summary.starts_with("Mitigation approved") { approvals = [entry.clone()] }
+        cited.push(entry)
+    }
+    let from: u64 = if cited.len() > sre.incident.MAX_POSTMORTEM_ITEMS { cited.len() - sre.incident.MAX_POSTMORTEM_ITEMS } else { 0 }
+    let unknowns: Vec<std.json.Value> = []
+    if founded { unknowns.push(sre.doc.text(words(language, "unknown"))) }
+    let check = (sre.doc.str_at(strategy, "verification_check") ?? "").trim().clone()
+    sre.doc.object([
+        ("summary", quoted(sre.doc.object_at(state, "alert"), "summary", words(language, "summary"))), ("impact", quoted(state, "impact", words(language, "impact"))),
+        ("timeline", sre.doc.list(cited.view_of()[from..])),
+        // A mitigation built on it brought the service back: probable, not confirmed.
+        ("cause", sre.doc.object([("statement", quoted(hypothesis, "statement", words(language, "cause"))), ("certainty", sre.doc.text(if founded { "probable" } else { "unknown" }))])),
+        ("strategy", quoted(strategy, "description", words(language, "strategy"))), ("actions_taken", sre.doc.list(approvals)),
+        ("verification", sre.doc.text(if check.is_empty() { words(language, "verification") } else { sre.incident.cut("${words(language, "check")}$check", sre.incident.MAX_POSTMORTEM_TEXT) })),
+        ("pending", sre.doc.list([])), ("unknowns", sre.doc.list(unknowns)),
+    ])
+}
+
+priv fn cut_fact(v: std.json.Value, key: str) -> std.json.Value {
+    let s = (sre.doc.str_at(v, key) ?? "").trim().clone()
+    if s.is_empty() { .Null } else { .Str(sre.incident.cut(s, 600)) }
+}
+
+/// What the model may use to write the narrative.
+pub fn facts(state: std.json.Value, events: Vec<sre.incident.Event>) -> std.json.Value {
+    let alert = sre.doc.object_at(state, "alert")
+    let strategy = sre.doc.object_at(state, "mitigation_strategy")
+    let ran = sre.doc.object_at(strategy, "execution")
+    let evidence = sre.doc.items_at(state, "evidence")
+    let from: u64 = if evidence.len() > 12 { evidence.len() - 12 } else { 0 }
+    let measured: Vec<std.json.Value> = []
+    for i in from..evidence.len() {
+        let e = evidence[i].clone()
+        measured.push(sre.doc.object([
+            ("source", cut_fact(e, if sre.doc.truthy(e, "tool") { "tool" } else { "source" })), ("finding", cut_fact(e, if sre.doc.truthy(e, "finding") { "finding" } else { "summary" })),
+        ]))
+    }
+    let operation = sre.doc.get(strategy, "operation") ?? .Null
+    sre.doc.object([
+        ("alert", sre.doc.object([("service", cut_fact(alert, "service")), ("severity", cut_fact(alert, "severity")), ("summary", cut_fact(alert, "summary"))])),
+        ("impact", cut_fact(state, "impact")), ("hypothesis", cut_fact(last_of(state, "hypotheses"), "statement")), ("evidence", sre.doc.list(measured)),
+        ("mitigation", sre.doc.object([
+            ("plan", cut_fact(strategy, "description")), ("operation", if sre.doc.is_object(operation) { operation } else { .Null }),
+            ("ran", if sre.doc.keys(ran).is_empty() { .Null } else { sre.doc.object([("outcome", cut_fact(ran, "outcome")), ("before_image", cut_fact(ran, "before_image")), ("after_image", cut_fact(ran, "after_image"))]) }),
+            ("verification_check", cut_fact(strategy, "verification_check")),
+        ])),
+        ("state_changes", sre.doc.list(changes_of(events).map({ e => sre.doc.text(sre.incident.event_summary(e.payload.value)) }))),
+    ])
+}
+
+/// One bounded model call; `None` on any failure, and the draft from the record stands.
+priv fn narrate(g: Gateway, incident_id: str, run_id: str, facts: std.json.Value, language: str) -> Option<std.json.Value>
+    needs { http.Client, std.sys.Random } fails { sql.Error } {
+    let prompt = sre.incident.cut("${PROMPT_NARRATIVE.replace("LANGUAGE", language_name(language))}\nObjective: postmortem\nFacts: ${sre.json.readable(facts)}", 32_000)
+    let task = "task_${sre.incident.mint("turn")?[5..]}"
+    // It must leave the record's fallback inside the 90 s after the resolution.
+    let reply = g.respond(prompt, incident_id, run_id, task, std.num.min(g.model_ms, 60_000)) catch { _ => return .None }
+    parse_narrative(reply.text)
+}
+
+/// The four sections as single paragraphs of plain text, or `None` if the reply is not just that.
+pub fn parse_narrative(text: str) -> Option<std.json.Value> {
+    let from = text.find("{") catch { _ => return .None }
+    let to = text.len()
+    while to > from && text.byte(to - 1) != '}' { to -= 1 }
+    let names: [str; 4] = ["what_happened", "probable_cause", "what_we_did", "how_we_verified"]
+    let v = sre.json.parse(std.bytes.of_str(text[from..to].clone()))?
+    if (try sre.json.closed(v, names)).is_err() { return .None }
+    let o = std.json.object()
+    for name in names {
+        let shown = ""
+        for c in (sre.doc.str_at(v, name) ?? "").chars() {
+            let u: u32 = c
+            std.text.push_scalar(mut shown, if sre.incident.is_hidden(u) { 32 } else { u })
+        }
+        let parts: Vec<str> = []
+        for w in shown.split(" ") { if !w.trim().is_empty() { parts.push(w.trim().clone()) } }
+        let clean = std.text.join(parts, " ")
+        if clean.is_empty() || !sre.json.sized(clean, 1, 1500) { return .None }
+        o.push(name, .Str(clean))
+    }
+    .Some(o.finish())
+}

@@ -1,0 +1,128 @@
+/// What follows an approval, a resolution and a failed verification. Each waits or works on its
+/// own job worker, and on any failure the manual path remains.
+namespace sre.investigation
+
+priv const MAX_REINVESTIGATIONS: u64 = 2
+priv const PERSON_SAID: str = "A person reported that the service still fails after it ran."
+
+/// Measures what an approval ran, once the delay passes and while the approval still stands. The
+/// wait lives in this process: a restart before it leaves the manual verification commands.
+pub fn verify(incident_id: str, run_id: str)
+    needs { sql.Db, sre.Runtime, sre.Background, sre.incident.Flow, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let seconds = std.num.parse_f64(sre.Runtime.setting("VERIFICATION_DELAY_SECONDS") ?? "60") catch { _ => 60.0 }
+    std.tasks.sleep(std.time.millis((seconds * 1000.0).to_i64())) catch { _ => return }
+    let read: Option<(sre.incident.Incident, sre.incident.Run)> = try sre.incident.current(incident_id, run_id)
+    match read {
+        .Some(found) => {
+            let state = found.0.state.value
+            // A person verified it first, or nothing ran: there is nothing to measure.
+            if sre.doc.str_at(state, "state") != .Some("verifying") || !sre.doc.has(sre.doc.object_at(state, "mitigation_strategy"), "execution") { return }
+            dispatch(incident_id, run_id, true)
+        }
+        .None => std.sys.Stdio.eprintln("verification_handoff_failed run_id=$run_id")
+    }
+}
+
+@derive(sql.Row)
+priv struct Chat { chat_id: i64 }
+
+/// Investigates again on the agent's own after a failed verification, twice at most per
+/// incident; then the linked chats are told that a person is needed.
+pub fn reinvestigate(incident_id: str)
+    needs { sql.Db, sre.Runtime, sre.Background, sre.incident.Flow, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(g) = Gateway.configured() else { return }
+    try {
+        let failed = failed_mitigations(incident_id)?.len()
+        if failed > MAX_REINVESTIGATIONS { return notify_gave_up(incident_id, failed)? }
+        let agent = agent_id(g)?
+        if failed == 0 || agent is .None { return }
+        // One key per failure: a replayed hook converges on the same run.
+        let started = start_as("reinvestigate-$incident_id-$failed", incident_id, "investigate", "system", agent ?? "")?
+        dispatch(incident_id, started)
+    } catch { _ => std.sys.Stdio.eprintln("reinvestigation_failed incident_id=$incident_id") }
+}
+
+priv fn start_as(command_id: str, incident_id: str, objective: str, actor: str, principal_id: str) -> str
+    needs { sql.Db, sre.incident.Flow, std.sys.Clock, std.sys.Random } fails { sql.Error, sre.incident.Rejected } {
+    let r = sre.incident.RunStart { command_id: command_id.clone(), incident_id: incident_id.clone(), objective: objective.clone(), actor: actor.clone(), actor_reference: .Some(sre.incident.Actor { principal_id: principal_id.clone() }) }
+    let m = sre.incident.at_now()
+    let done = sql.tx { mut tx => provide { sql.InTx(tx.id()) } { sre.incident.start_run(r, m)? } }?
+    done.run.run_id.clone()
+}
+
+priv fn notify_gave_up(incident_id: str, failed: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = sre.time.now()
+    let payload = std.json.encode(sre.doc.object([("incident_id", sre.doc.text(incident_id)), ("failed", sre.doc.int(failed.to_i64()))]))
+    for c in sql"SELECT chat_id FROM incident.chat_links".query_as<Chat>()? {
+        let _ = sql"INSERT INTO incident.chat_outbox (chat_id, kind, dedup_key, payload, created_at, attempts, next_attempt_at) VALUES (${c.chat_id}, 'reinvestigation_exhausted', ${"reinvestigation_exhausted:$incident_id"}, $payload, $now, 0, $now) ON CONFLICT DO NOTHING".exec()?
+    }
+}
+
+/// Every mitigation of the incident that ran and whose verification failed, oldest first, with
+/// what the verification said. Read from the incident's own events.
+pub fn failed_mitigations(incident_id: str) -> Vec<std.json.Value> needs { sql.Db } fails { sql.Error } {
+    let events = sre.incident.incident_events(incident_id)?
+    events.sort_by({ a, b => match a.occurred_at.cmp(b.occurred_at) { .Equal => a.sequence.cmp(b.sequence), other => other } })
+    let out: Vec<std.json.Value> = []
+    for e in events {
+        if e.kind != "state_change" || sre.doc.str_at(e.payload.value, "transition_id") != .Some("verification_failed") { continue }
+        let strategy = sre.doc.object_at(sre.doc.object_at(e.payload.value, "incident_state"), "mitigation_strategy")
+        let .Some(description) = sre.doc.filled(strategy, "description") else { continue }
+        // The agent's verdict from the same run; else a person judged it.
+        let said = PERSON_SAID.clone()
+        for v in events {
+            if v.run_id != e.run_id || v.sequence >= e.sequence || v.kind != "investigation_result" { continue }
+            let outcome = sre.doc.object_at(v.payload.value, "outcome")
+            if sre.doc.str_at(outcome, "action") == .Some("verify_mitigation") && !sre.doc.truthy(outcome, "passed") && sre.doc.filled(outcome, "summary") is .Some(s) { said = sre.incident.cut(s, 2000) }
+        }
+        let o = std.json.object()
+        o.push("description", .Str(sre.incident.cut(description, 4000)))
+        if sre.doc.get(strategy, "operation") is .Some(op) && sre.doc.is_object(op) { o.push("operation", full_operation(op)) }
+        o.push("verification", .Str(said))
+        out.push(o.finish())
+    }
+    let from: u64 = if out.len() > 8 { out.len() - 8 } else { 0 }
+    out.view_of()[from..].to_vec()
+}
+
+/// Opens the postmortem of a resolved incident with a draft, so a person only reads, approves
+/// and closes it. The model writes the narrative and the record is the fallback.
+pub fn draft_postmortem(incident_id: str)
+    needs { sql.Db, sre.Runtime, sre.incident.Flow, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let mode = sre.Runtime.setting("POSTMORTEM_DRAFT") ?? ""
+    let .Some(g) = Gateway.configured() else { return }
+    if mode != "agent" && mode != "record" { return }
+    try {
+        let .Some(agent) = agent_id(g)? else { return }
+        // One key per incident: a second resolution replays the same start.
+        let run_id = start_as("postmortem-$incident_id", incident_id, "postmortem", "agent", agent)?
+        let .Some(incident) = sre.incident.get_incident(incident_id)? else { return }
+        // A replayed resolution finds the draft written: no second model call.
+        if sre.incident.get_postmortem(incident_id)? is .Some(_) { return }
+        let runs = sre.incident.list_run_ids(incident_id)?
+        let events = sre.incident.incident_events(incident_id)?
+        let content = compose(incident.state.value, events, language())
+        let author = "system"
+        let narrative = if mode == "agent" { narrate(g, incident_id, run_id, facts(incident.state.value, events), language())? } else { Option<std.json.Value>.None }
+        if narrative is .Some(n) {
+            sre.doc.set(mut content, "summary", sre.doc.get(n, "what_happened") ?? .Null)
+            let cause = sre.doc.object_at(content, "cause")
+            sre.doc.set(mut cause, "statement", sre.doc.get(n, "probable_cause") ?? .Null)
+            sre.doc.set(mut content, "cause", cause)
+            sre.doc.set(mut content, "strategy", sre.doc.get(n, "what_we_did") ?? .Null)
+            sre.doc.set(mut content, "verification", sre.doc.get(n, "how_we_verified") ?? .Null)
+            author = agent.clone()
+        }
+        let _ = sre.incident.validate_postmortem(content)?
+        let now = sre.time.now()
+        sql.tx { mut tx => provide { sql.InTx(tx.id()) } {
+            let written = sre.incident.get_postmortem(incident_id, true)?
+            let state = if sre.incident.get_incident(incident_id)? is .Some(i) { i.state.value.clone() } else { std.json.Value.Null }
+            let id = sre.doc.filled(sre.doc.object_at(state, "postmortem"), "postmortem_id") ?? ""
+            // Someone wrote it first, or the incident moved on.
+            if written is .None && sre.doc.str_at(state, "state") == .Some("postmortem") && !id.is_empty() {
+                sre.incident.save_postmortem(id, incident_id, 0, content, runs, author, now)?
+            }
+        } }?
+    } catch { _ => std.sys.Stdio.eprintln("postmortem_draft_failed incident_id=$incident_id") }
+}

@@ -1,0 +1,88 @@
+/// Grant-governed access to exact versions of instruction-only skills.
+namespace sre.knowledge
+
+/// An unavailable version, an ungranted one and a missing dependency share one answer.
+priv fn missing_skill() -> sre.gate.Refused {
+    sre.gate.refusal(404, "resource_not_found", "The requested resource was not found.").stop()
+}
+
+priv fn skills_unavailable() -> sre.gate.Refusal { sre.gate.refusal(503, "audit_unavailable", "Audit unavailable.").retry() }
+
+@derive(std.Json)
+priv struct Resolution { skill: sre.control.SkillVersion, dependencies: Vec<sre.control.SkillVersion>, request_id: str, retryable: bool }
+
+/// `GET /v1/skills/{skill_id}/{version}/resolve`: the version and its pinned dependencies, once
+/// every one of them is granted.
+priv fn resolve_skill(req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let request_id = sre.gate.request_id(req) catch { e => return sre.gate.internal_error(e) }
+    let c = sre.gate.Call.open(request_id)
+    // The version the decision is about: the one asked for, or the dependency that ended it.
+    let about = ""
+    let outcome: Result<http.Response, sre.gate.Refusal> = try {
+        .Ok(resolve(mut c, mut about, req)?)
+    } catch {
+        sre.gate.Refused { why } => .Err(why)
+        e => return sre.gate.internal_error(e)
+    }
+    let (answer, end) = c.end(move outcome)
+    let code = (end.code ?? "grant_matched").clone()
+    let subject = c.caller is .Some(_) && c.decision is .Some(_) && code != "audit_unavailable"
+    let stage = if subject { "authorization" } else {
+        match end.status {
+            422 => "validation"
+            401 => "authentication"
+            _ => "audit"
+        }
+    }
+    try {
+        append(c, Record { operation: "skills.resolve", action: "invoke", stage, resource_type: "skill", resource_id: about, subject }, end, .Some(code))?
+        answer
+    } catch { _ => sre.gate.audit_unavailable().response(c.request_id) }
+}
+
+priv fn resolve(mut c: sre.gate.Call, mut about: str, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let (skill_id, version) = sre.control.skill_path(req) ?? fail sre.gate.refusal(422, "contract_validation_failed", "Request validation failed.").stop()
+    about = "$skill_id@$version"
+    let a = c.admit(req, sre.gate.scope("invoke", "skill", about), sre.gate.Refusals {
+        denied: missing_skill().why,
+        unavailable: .Some(skills_unavailable()),
+        unauthenticated: sre.gate.unauthenticated(),
+        audit_unavailable: sre.gate.audit_unavailable(),
+    })?
+    let found = read_skill(mut c, mut about, a, skill_id, version) catch {
+        sre.gate.Refused { why } => fail sre.gate.Refused { why }
+        _ => fail skills_unavailable().stop()
+    }
+    http.Response.json(200, Resolution { skill: found.0, dependencies: found.1, request_id: c.request_id.clone(), retryable: false })
+}
+
+/// Every grant is checked before any dependency is read. A dependency may not have its own.
+priv fn read_skill(mut c: sre.gate.Call, mut about: str, a: sre.gate.Admitted, skill_id: str, version: str) -> (sre.control.SkillVersion, Vec<sre.control.SkillVersion>)
+    needs { sql.Db } fails { sre.gate.Refused, sql.Error } {
+    let skill = sre.control.find_skill(skill_id, version)? ?? fail missing_skill()
+    let decisions: Vec<sre.gate.Decision> = []
+    for d in skill.manifest.dependencies {
+        let id = "${d.skill_id}@${d.version}"
+        let decision = sre.gate.evaluate(a.caller.principal, sre.gate.scope("invoke", "skill", id))?
+        if !decision.allowed() {
+            about = id
+            c.decision = .Some(decision)
+            fail missing_skill()
+        }
+        decisions.push(decision)
+    }
+    let resolved: Vec<sre.control.SkillVersion> = []
+    for i in 0..decisions.len() {
+        let d = skill.manifest.dependencies[i].clone()
+        let found = sre.control.find_skill(d.skill_id, d.version)?
+        if found is .Some(one) && one.manifest.dependencies.len() == 0 { resolved.push(one.clone()) }
+        else {
+            about = "${d.skill_id}@${d.version}"
+            c.decision = .Some(decisions[i].clone())
+            fail missing_skill()
+        }
+    }
+    (skill, resolved)
+}

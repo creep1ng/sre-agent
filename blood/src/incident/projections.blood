@@ -1,0 +1,357 @@
+/// Safe read projections of the incident store: only allow-listed fields leave it.
+namespace sre.incident
+
+/// Stored data names something outside the supported contract, or an event lost its decision.
+@derive(Copy, Eq, Show)
+pub enum Unreadable { Unsupported, MissingDecision }
+
+pub fn cursor(sequence: i64) -> str { "seq:$sequence" }
+
+/// `seq:<n>` with n of at least -1; `None` for anything else.
+pub fn parse_cursor(after: Option<str>) -> Option<i64> {
+    let .Some(text) = after else { return .Some(-1) }
+    if !text.starts_with("seq:") { return .None }
+    let digits = text[4..].clone()
+    if digits == "-1" { return .Some(-1) }
+    if digits.is_empty() || !sre.vocabulary.all(digits, { c => c >= '0' && c <= '9' }) { return .None }
+    (try std.num.parse_i64(digits)).ok()
+}
+
+pub fn is_run_id(s: str) -> bool { tagged(s, "run_", 8, 32) }
+
+/// `prefix` and `min` to `max` lowercase letters or digits.
+pub fn tagged(s: str, prefix: str, min: u64, max: u64) -> bool {
+    s.starts_with(prefix) && s.len() >= prefix.len() + min && s.len() <= prefix.len() + max
+        && sre.vocabulary.all(s[prefix.len()..].clone(), { c => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') })
+}
+
+priv fn is_severity(s: str) -> bool { sre.json.one_of(s, ["sev1", "sev2", "sev3", "sev4"]) }
+
+priv fn transition_summary(id: str) -> Option<str> {
+    match id {
+        "open_triage" => .Some("Triage opened.")
+        "triage_dismiss" => .Some("Alert dismissed.")
+        "triage_link" => .Some("Alert linked to an existing incident.")
+        "triage_declare" => .Some("Incident declared.")
+        "start_investigation" => .Some("Investigation started.")
+        "continue_investigation" => .Some("Investigation continued.")
+        "propose_mitigation" => .Some("Mitigation proposed.")
+        "apply_mitigation" => .Some("Mitigation approved.")
+        "reject_mitigation" => .Some("Mitigation sent back for changes.")
+        "verification_failed" => .Some("Verification failed; returned to investigating.")
+        "verification_passed" => .Some("Service verified stable.")
+        "start_postmortem" => .Some("Postmortem started.")
+        "close_incident" => .Some("Incident closed.")
+        _ => .None
+    }
+}
+pub fn is_named_transition(id: str) -> bool { transition_summary(id) is .Some(_) }
+
+priv fn terminated_summary(reason: str) -> Option<str> {
+    match reason {
+        "completed" => .Some("Investigation concluded; the run ended.")
+        "max_steps" => .Some("Investigation run ended: step budget exhausted; a new run may retry.")
+        "needs_human" => .Some("Investigation run ended: it needs a human; a new run may retry.")
+        "invalid_output" => .Some("Investigation run ended: invalid agent output; a new run may retry.")
+        "upstream_unavailable" => .Some("Investigation run ended: the model provider or an MCP tool was unavailable; a new run may retry.")
+        _ => .None
+    }
+}
+
+/// Why a dispatch ended, as the operator reads it.
+priv fn dispatch_cause(code: str) -> Option<str> {
+    match code {
+        "harness_not_configured" => .Some("the investigator gateway is not configured.")
+        "harness_identity_unavailable" => .Some("the investigator's agent identity is inactive or missing; reactivate it in Principals or ask an administrator.")
+        "mcp_discovery_denied" => .Some("the agent identity has no grant to discover the MCP tools.")
+        "mcp_discovery_rejected" => .Some("the MCP server is not configured or rejected tool discovery.")
+        "mcp_discovery_transient" => .Some("the MCP server did not answer tool discovery.")
+        "governed_call_denied" => .Some("a governed call of the agent was denied.")
+        "investigation_mcp_contract_rejected" => .Some("an MCP call did not match the tool contract.")
+        "investigation_upstream_unavailable" => .Some("the model provider was unavailable.")
+        "investigation_tool_unavailable" => .Some("an MCP tool failed or did not answer in time.")
+        "tool_timeout" => .Some("an MCP tool did not answer within the investigator's tool timeout.")
+        "investigation_max_steps" => .Some("the agent used its whole step budget.")
+        "investigation_invalid_output" => .Some("the model returned output the harness cannot use.")
+        "investigation_no_measured_evidence" => .Some("no cited evidence had measured data.")
+        "investigator_failed" => .Some("the investigator failed unexpectedly.")
+        "result_persistence_uncertain" => .Some("the result could not be confirmed as saved.")
+        "stale_incident_snapshot" => .Some("the incident changed while the agent investigated.")
+        "producer_interrupted" => .Some("the previous dispatch was interrupted.")
+        _ => .None
+    }
+}
+
+priv const START_BLOCKED: str = "run_start_not_authorized"
+priv const START_CAUSE: str = "the declarant lacks the run.start grant; an administrator must grant it, then a person may start the investigation."
+
+/// Why an approval with an operation was not applied.
+priv fn execution_cause(code: str) -> Option<str> {
+    match code {
+        "precondition_failed" => .Some("the deploy-executor's catalog no longer offers the operation as proposed.")
+        "operation_not_authorized" => .Some("the agent holds no mitigation.execute grant for the operation.")
+        "executor_unavailable" => .Some("the deploy-executor is not configured or did not answer.")
+        "execution_failed" => .Some("the deploy-executor answered with a failure.")
+        _ => .None
+    }
+}
+
+priv fn projected_reason(payload: std.json.Value) -> Option<str> {
+    for code in [sre.doc.str_at(sre.doc.object_at(payload, "dispatch_receipt"), "reason_code"), sre.doc.str_at(payload, "reason_code")] {
+        if code is .Some(c) && (c == START_BLOCKED || dispatch_cause(c) is .Some(_) || execution_cause(c) is .Some(_)) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// Who acted, when the document says it in the supported form.
+pub fn actor_view(document: std.json.Value) -> std.json.Value {
+    let r = sre.doc.get(document, "actor_reference") ?? .Null
+    let name = sre.doc.get(r, "display_name") ?? .Null
+    let id = sre.doc.str_at(r, "principal_id") ?? ""
+    if sre.doc.str_at(r, "reference_version") != .Some("1.0.0") || !sre.vocabulary.is_identifier(id) || !(name is .Null | .Str(_)) { return .Null }
+    sre.doc.object([("reference_version", sre.doc.text("1.0.0")), ("principal_id", sre.doc.text(id)), ("display_name", name)])
+}
+
+/// What the deploy-executor ran on approval, from the receipt the incident keeps.
+priv fn executed_summary(state: std.json.Value) -> Option<str> {
+    let strategy = sre.doc.object_at(state, "mitigation_strategy")
+    let .Some(ran) = sre.doc.get(strategy, "execution") else { return .None }
+    let .Some(operation) = sre.doc.get(strategy, "operation") else { return .None }
+    if !sre.doc.is_object(ran) || !sre.doc.is_object(operation) { return .None }
+    let parameters = sre.doc.object_at(operation, "parameters")
+    let change = ""
+    if sre.doc.filled(ran, "before_image") is .Some(before) && sre.doc.filled(ran, "after_image") is .Some(after) { change = " ($before → $after)" }
+    else if sre.doc.filled(parameters, "flag") is .Some(name) { change = " ($name → ${sre.doc.str_at(parameters, "variant") ?? "None"})" }
+    .Some("Mitigation approved; the deploy-executor ran ${sre.doc.str_at(operation, "operation") ?? "None"} on ${sre.doc.str_at(operation, "service") ?? "None"}: ${sre.doc.str_at(ran, "outcome") ?? "None"}$change.")
+}
+
+pub fn event_summary(payload: std.json.Value) -> str {
+    if sre.doc.str_at(payload, "transition_id") is .Some(id) {
+        if id == "apply_mitigation" && executed_summary(sre.doc.object_at(payload, "incident_state")) is .Some(ran) { return ran.clone() }
+        return transition_summary(id) ?? "Transition $id applied."
+    }
+    let code = sre.doc.str_at(payload, "reason_code") ?? ""
+    if code == START_BLOCKED { return "The investigation did not start: $START_CAUSE" }
+    if sre.doc.get(payload, "dispatch_receipt") is .Some(receipt) && sre.doc.is_object(receipt) {
+        // A run's second dispatch verifies what its approval ran.
+        let name = if (sre.doc.str_at(receipt, "dispatch_id") ?? "").ends_with("-verify") { "Verification" } else { "Investigation" }
+        let status = sre.doc.str_at(receipt, "status") ?? ""
+        let ended = sre.doc.str_at(receipt, "reason_code") ?? ""
+        if status == "pending" { return "$name dispatch started." }
+        if ended == "investigation_no_measured_evidence" { return "$name dispatch ended: no cited evidence had measured data." }
+        if status == "success" { return "$name dispatch ended: success." }
+        if status == "confirmed_failure" || status == "unknown" {
+            let cause = dispatch_cause(ended)
+            let agent = sre.doc.str_at(receipt, "agent_principal_id") ?? ""
+            if ended == "harness_identity_unavailable" && sre.vocabulary.is_identifier(agent) {
+                cause = .Some("the configured identity '$agent' is inactive or not an agent; reactivate it in Principals or ask an administrator.")
+            }
+            return if cause is .Some(why) { "$name dispatch ended: $status. Cause: $why" } else { "$name dispatch ended: $status." }
+        }
+    }
+    let ended = sre.doc.str_at(sre.doc.object_at(payload, "run_patch"), "terminated_reason") ?? ""
+    if ended == "denied" { return "Authorization denied; an administrator must grant the capability, then a new run may retry." }
+    if terminated_summary(ended) is .Some(line) { return line.clone() }
+    let outcome = sre.doc.object_at(payload, "outcome")
+    match sre.doc.str_at(outcome, "action") ?? "" {
+        "verify_mitigation" => return if sre.doc.truthy(outcome, "passed") { "Verification found the service recovered." } else { "Verification found the service had not recovered." }
+        "request_human" => return if sre.doc.str_at(payload, "state") == .Some("verifying") { "Verification requested human review." } else { "Investigation requested human review." }
+        "propose_hypothesis" => return "Investigation proposed a hypothesis."
+        "propose_mitigation" => return "Investigation proposed a mitigation."
+        "conclude" => return "Investigation concluded."
+        _ => ()
+    }
+    if sre.doc.str_at(payload, "refused_command") == .Some("approve_mitigation") && execution_cause(code) is .Some(cause) {
+        return "Approval not applied: $cause The incident stays mitigating."
+    }
+    "Incident event recorded."
+}
+
+pub fn project_event(e: Event, decision: Option<std.json.Value>) -> std.json.Value fails { Unreadable } {
+    let .Some(document) = decision else { fail .MissingDecision }
+    let actor = sre.doc.str_at(document, "actor") ?? ""
+    if !sre.json.one_of(actor, ["human", "agent", "system"]) { fail .MissingDecision }
+    let payload = e.payload.value
+    let state = if sre.doc.has(payload, "to") { sre.doc.str_at(payload, "to") } else { sre.doc.str_at(payload, "state") }
+    let request: Option<str> = .None
+    if sre.doc.str_at(payload, "request_id") is .Some(raw) && (try std.Uuid.parse(raw)) is .Ok(id) { request = .Some(id.text()) }
+    let task: Option<str> = .None
+    if e.turn_id is .Some(turn) && tagged(turn, "turn_", 8, 32) { task = .Some("task_${turn[5..]}") }
+    sre.doc.object([
+        ("event_id", sre.doc.text(e.event_id)), ("kind", sre.doc.text(e.kind)), ("sequence", sre.doc.int(e.sequence)),
+        ("state", sre.doc.opt(state)), ("summary", sre.doc.text(event_summary(payload))),
+        ("actor", sre.doc.object([("type", sre.doc.text(actor)), ("reference", actor_view(document))])),
+        ("turn_id", sre.doc.opt(e.turn_id)), ("task_id", sre.doc.opt(task)), ("request_id", sre.doc.opt(request)),
+        ("reason_code", sre.doc.opt(projected_reason(payload))), ("occurred_at", sre.doc.text(e.occurred_at.iso())),
+    ])
+}
+
+priv fn project_alert(alert: std.json.Value) -> std.json.Value fails { Unreadable } {
+    let out = std.json.object()
+    for field in ["alert_id", "service", "severity", "status", "observed_at", "summary", "source"] {
+        let .Some(value) = sre.doc.filled(alert, field) else { fail .Unsupported }
+        if field == "severity" && !is_severity(value) { fail .Unsupported }
+        out.push(field, .Str(value))
+    }
+    let origin = sre.doc.get(alert, "origin") ?? .Null
+    if !(origin is .Null) {
+        let known: [str; 4] = ["signal", "condition", "detector", "observed_at"]
+        if (try sre.json.closed(origin, known)).is_err() { fail .Unsupported }
+        let kept = std.json.object()
+        for key in known { if sre.doc.str_at(origin, key) is .Some(s) { kept.push(key, .Str(s.clone())) } }
+        out.push("origin", kept.finish())
+    }
+    out.finish()
+}
+
+priv fn project_approvals(state: std.json.Value) -> std.json.Value fails { Unreadable } {
+    if sre.doc.has(state, "approvals") && !(sre.doc.get(state, "approvals") is .Some(.List(_))) { fail .Unsupported }
+    let out: Vec<std.json.Value> = []
+    for entry in sre.doc.items_at(state, "approvals") {
+        let granted = sre.doc.get(entry, "granted") ?? .Null
+        if sre.doc.str_at(entry, "approval_id") is .None || sre.doc.str_at(entry, "subject_id") is .None
+            || sre.doc.str_at(entry, "decided_at") is .None || !(granted is .Bool(_)) { fail .Unsupported }
+        out.push(sre.doc.object([
+            ("approval_id", sre.doc.opt(sre.doc.str_at(entry, "approval_id"))), ("subject_id", sre.doc.opt(sre.doc.str_at(entry, "subject_id"))),
+            ("granted", granted), ("decided_at", sre.doc.opt(sre.doc.str_at(entry, "decided_at"))),
+        ]))
+    }
+    sre.doc.list(out)
+}
+
+priv fn run_summary(id: str, version: i64, state: std.json.Value, updated: sre.time.Ts) -> std.json.Value {
+    sre.doc.object([
+        ("run_id", sre.doc.text(id)), ("version", sre.doc.int(version)), ("status", sre.doc.opt(sre.doc.str_at(state, "status"))),
+        ("current_state", sre.doc.opt(sre.doc.str_at(state, "current_state"))), ("updated_at", sre.doc.text(updated.iso())),
+    ])
+}
+
+/// The observable state of a run. The cursor is the position of the last event this state
+/// already reflects, so a consumer that polls from it never skips an event.
+pub fn project_run_state(run: Run, sequence: i64) -> std.json.Value needs { Flow } fails { Unreadable } {
+    let state = run.state.value
+    let status = sre.doc.str_at(state, "status") ?? ""
+    let name = sre.doc.str_at(state, "current_state") ?? ""
+    if !sre.json.one_of(status, ["running", "awaiting_human", "completed", "terminated"]) || !Flow.has_state(name) { fail .Unsupported }
+    sre.doc.object([
+        ("run_id", sre.doc.text(run.run_id)), ("incident_id", sre.doc.text(run.incident_id)), ("workflow_version", sre.doc.text(WORKFLOW_VERSION)),
+        ("status", sre.doc.text(status)), ("current_state", sre.doc.text(name)),
+        ("pending_command", sre.doc.opt(sre.doc.str_at(state, "pending_command"))), ("cursor", sre.doc.text(cursor(sequence))),
+        ("terminated_reason", sre.doc.opt(sre.doc.str_at(state, "terminated_reason"))), ("updated_at", sre.doc.text(run.updated_at.iso())),
+    ])
+}
+
+priv fn is_supported(state: std.json.Value) -> bool {
+    sre.doc.str_at(state, "workflow_id") == .Some(WORKFLOW_ID.clone()) && sre.doc.str_at(state, "workflow_version") == .Some(WORKFLOW_VERSION.clone())
+}
+
+pub fn project_detail(id: str, state: std.json.Value, version: i64, updated: sre.time.Ts, runs: std.json.Value) -> std.json.Value
+    needs { Flow } fails { Unreadable } {
+    let name = sre.doc.str_at(state, "state") ?? ""
+    let severity = sre.doc.get(state, "severity") ?? .Null
+    if !is_supported(state) || !Flow.has_state(name) { fail .Unsupported }
+    if !(severity is .Null) && !is_severity(sre.doc.str_at(state, "severity") ?? "") { fail .Unsupported }
+    let alert = sre.doc.get(state, "alert") ?? .Null
+    // A declaration without alert context stores only its id: an explicit absence, never
+    // invented data. A corrupt fragment that claims these keys still fails.
+    if sre.doc.is_object(alert) && !sre.doc.has(alert, "service") && !sre.doc.has(alert, "summary") && !sre.doc.has(alert, "source") { alert = .Null }
+    sre.doc.object([
+        ("incident_id", sre.doc.text(id)), ("workflow_version", sre.doc.text(WORKFLOW_VERSION)), ("state", sre.doc.text(name)),
+        ("title", sre.doc.opt(title_of(state))), ("severity", severity), ("impact", sre.doc.opt(sre.doc.str_at(state, "impact"))),
+        ("alert", if alert is .Null { .Null } else { project_alert(alert)? }), ("approvals", project_approvals(state)?),
+        ("version", sre.doc.int(version)), ("updated_at", sre.doc.text(updated.iso())), ("runs", runs.clone()),
+    ])
+}
+
+pub fn project_incident(i: Incident, runs: Vec<Run>) -> std.json.Value needs { Flow } fails { Unreadable } {
+    let listed = sre.doc.list(runs.map({ r => run_summary(r.run_id, r.version, r.state.value, r.updated_at) }))
+    project_detail(i.incident_id, i.state.value, i.version, i.updated_at, listed)?
+}
+
+/// One row of the incident list; `None` for an incident of another workflow version.
+pub fn project_list_item(i: Incident, run: Option<Run>) -> Option<std.json.Value> needs { Flow } fails { Unreadable } {
+    let state = i.state.value
+    if !is_supported(state) { return .None }
+    let name = sre.doc.str_at(state, "state") ?? ""
+    if !Flow.has_state(name) { fail .Unsupported }
+    let alert = sre.doc.object_at(state, "alert")
+    let severity = sre.doc.str_at(state, "severity") ?? ""
+    let latest: std.json.Value = .Null
+    let pending: std.json.Value = .Null
+    if run is .Some(r) {
+        let s = r.state.value
+        latest = sre.doc.object([
+            ("run_id", sre.doc.text(r.run_id)), ("status", sre.doc.opt(sre.doc.filled(s, "status"))),
+            ("current_state", sre.doc.opt(sre.doc.filled(s, "current_state"))), ("pending_command", sre.doc.opt(sre.doc.filled(s, "pending_command"))),
+            ("terminated_reason", sre.doc.opt(sre.doc.filled(s, "terminated_reason"))), ("updated_at", sre.doc.text(r.updated_at.iso())),
+        ])
+        let command = sre.doc.filled(s, "pending_command") ?? ""
+        if sre.doc.str_at(s, "status") == .Some("awaiting_human") && (command == "approve_mitigation" || command == "escalate") {
+            let strategy = sre.doc.object_at(state, "mitigation_strategy")
+            let proposed = command == "approve_mitigation" && sre.doc.str_at(strategy, "approval_status") == .Some("pending")
+            pending = sre.doc.object([
+                ("command", sre.doc.text(command)), ("run_id", sre.doc.text(r.run_id)), ("incident_version", sre.doc.int(i.version)),
+                ("waiting_since", sre.doc.text(r.updated_at.iso())),
+                ("mitigation_id", if proposed { sre.doc.opt(sre.doc.filled(strategy, "mitigation_id")) } else { .Null }),
+            ])
+        }
+    }
+    .Some(sre.doc.object([
+        ("incident_id", sre.doc.text(i.incident_id)), ("state", sre.doc.text(name)),
+        ("severity", if is_severity(severity) { sre.doc.text(severity) } else { .Null }),
+        ("service", sre.doc.opt(sre.doc.filled(alert, "service"))), ("summary", sre.doc.opt(sre.doc.filled(alert, "summary"))),
+        ("title", sre.doc.opt(title_of(state))), ("impact", sre.doc.opt(sre.doc.filled(state, "impact"))),
+        ("opened_at", sre.doc.text(i.created_at.iso())), ("updated_at", sre.doc.text(i.updated_at.iso())), ("version", sre.doc.int(i.version)),
+        ("latest_run", latest), ("pending_decision", pending),
+    ]))
+}
+
+/// The persisted historical snapshot, never the current aggregate.
+pub fn project_snapshot(s: Snapshot) -> std.json.Value needs { Flow } fails { Unreadable } {
+    let run = run_summary(s.run_id, s.version, s.run_state.value, s.created_at)
+    sre.doc.object([
+        ("snapshot_id", sre.doc.text(s.snapshot_id)), ("incident_id", sre.doc.text(s.incident_id)), ("run_id", sre.doc.text(s.run_id)),
+        ("version", sre.doc.int(s.version)), ("event_sequence", sre.doc.int(s.event_sequence)),
+        ("incident", project_detail(s.incident_id, s.incident_state.value, s.version, s.created_at, sre.doc.list([run.clone()]))?),
+        ("run", run), ("created_at", sre.doc.text(s.created_at.iso())),
+    ])
+}
+
+/// Controls, zero-width characters and bidirectional overrides.
+pub fn is_hidden(u: u32) -> bool {
+    u < 32 || (u >= 0x7f && u <= 0x9f) || (u >= 0x200b && u <= 0x200f) || (u >= 0x202a && u <= 0x202e)
+        || (u >= 0x2060 && u <= 0x2064) || (u >= 0x2066 && u <= 0x2069) || u == 0xfeff
+}
+
+/// The incident's short title: one line of plain text, or `None`. It is the one field of model
+/// output the safe projections show, so it is checked wherever it is written or read.
+pub fn clean_title(value: std.json.Value) -> Option<str> {
+    let .Str(raw) = value else { return .None }
+    let kept = ""
+    for c in raw.trim().chars() {
+        let u: u32 = c
+        if u == 10 || u == 13 || u == 11 || u == 12 || (u >= 0x1c && u <= 0x1e) || u == 0x85 || u == 0x2028 || u == 0x2029 { return .None }
+        if !is_hidden(u) { std.text.push_scalar(mut kept, u) }
+    }
+    let words: Vec<str> = []
+    for w in kept.split(" ") { if !w.trim().is_empty() { words.push(w.trim().clone()) } }
+    let title = std.text.join(words, " ")
+    if title.is_empty() || !sre.json.sized(title, 1, 60) { .None } else { .Some(title) }
+}
+
+/// The latest hypothesis's title: a later hypothesis renames the incident, or unnames it.
+pub fn title_of(state: std.json.Value) -> Option<str> {
+    let hypotheses = sre.doc.items_at(state, "hypotheses")
+    if hypotheses.is_empty() { return .None }
+    clean_title(sre.doc.get(hypotheses[hypotheses.len() - 1], "title") ?? .Null)
+}
+
+test "a cursor is a sequence of at least minus one" {
+    assert parse_cursor(.None) == .Some(-1) && parse_cursor(.Some("seq:12")) == .Some(12) && parse_cursor(.Some("seq:-1")) == .Some(-1)
+    assert parse_cursor(.Some("seq:-2")) is .None && parse_cursor(.Some("12")) is .None && parse_cursor(.Some("seq:")) is .None
+}
+
+test "a title is one short line without hidden characters" {
+    assert clean_title(.Str(" Fallan  los cobros\u{200b} ")) == .Some("Fallan los cobros")
+    assert clean_title(.Str("a\nb")) is .None && clean_title(.Null) is .None
+}

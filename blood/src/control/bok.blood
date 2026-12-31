@@ -1,0 +1,287 @@
+/// Body of Knowledge versions: immutable collections of runbook chunks an agent may search.
+namespace sre.control
+
+pub const BOK_PUBLISH: Operation = Operation { name: "catalog.create", action: "admin.write", resource_id: "catalog", reason: .Some("grant_matched") }
+pub const BOK_READ: Operation = Operation { name: "catalog.read", action: "admin.read", resource_id: "catalog", reason: .Some("grant_matched") }
+
+priv const BOK_OWNER: str = "bok-platform"
+priv const MAX_DOCUMENTS: u64 = 20
+priv const MAX_CHUNKS: u64 = 50
+
+@derive(std.Json, sql.Row)
+priv struct BokChunk { section_id: str, chunk_index: i64, content: str }
+
+@derive(std.Json)
+priv struct BokDocument { document_id: str, title: str, source_ref: str, chunks: Vec<BokChunk> }
+
+@derive(std.Json)
+priv struct BokBody { collection_id: str, version: str, display_name: str, description: str, documents: Vec<BokDocument> }
+
+@derive(std.Json)
+priv struct BokSummary {
+    resource_id: str
+    collection_id: str
+    version: str
+    owner_id: str
+    display_name: str
+    description: str
+    visibility: str
+    status: str
+    document_count: u64
+    chunk_count: u64
+}
+
+@derive(std.Json)
+priv struct BokVersion {
+    resource_id: str
+    collection_id: str
+    version: str
+    owner_id: str
+    display_name: str
+    description: str
+    visibility: str
+    status: str
+    document_count: u64
+    chunk_count: u64
+    published_by: Option<str>
+    origin: Option<str>
+    documents: Vec<BokDocument>
+}
+
+@derive(sql.Row)
+priv struct BokVersionRow {
+    owner_id: str
+    display_name: str
+    description: str
+    visibility: str
+    status: str
+    manifest_sha256: str
+    published_by: Option<str>
+    origin: Option<str>
+}
+
+@derive(sql.Row)
+priv struct BokDocumentRow { document_id: str, title: str, source_ref: str, content_sha256: str }
+
+@derive(sql.Row)
+priv struct BokChunkRow { document_id: str, section_id: str, chunk_index: i64, content: str }
+
+/// Whether nothing is left once blanks are trimmed; the four separators U+001C to U+001F count.
+priv fn is_blank(s: str) -> bool {
+    for ch in s.chars() {
+        let u: u32 = ch
+        if !std.text.is_whitespace(ch) && !(u >= 28 && u <= 31) { return false }
+    }
+    true
+}
+
+priv fn chunk_body(raw: std.json.Value) -> BokChunk fails { sre.json.Invalid } {
+    sre.json.closed(raw, ["section_id", "chunk_index", "content"])?
+    let k = BokChunk {
+        section_id: sre.json.text(raw, "section_id")?,
+        chunk_index: sre.json.nullable_int(raw, "chunk_index")? ?? fail sre.json.Invalid {},
+        content: sre.json.text(raw, "content")?,
+    }
+    must(is_slug(k.section_id) && k.chunk_index >= 0 && k.chunk_index < MAX_CHUNKS.to_i64())?
+    must(sre.json.sized(k.content, 1, 4000) && !is_blank(k.content))?
+    k
+}
+
+priv fn document_body(raw: std.json.Value) -> BokDocument fails { sre.json.Invalid } {
+    sre.json.closed(raw, ["document_id", "title", "source_ref", "chunks"])?
+    let .Some(.List(items)) = sre.json.member(raw, "chunks") else { fail sre.json.Invalid {} }
+    must(items.len() >= 1 && items.len() <= MAX_CHUNKS)?
+    let chunks: Vec<BokChunk> = []
+    for i in 0..items.len() {
+        let k = chunk_body(items.get(i))?
+        for seen in chunks { must(seen.section_id != k.section_id || seen.chunk_index != k.chunk_index)? }
+        chunks.push(k)
+    }
+    let d = BokDocument { document_id: sre.json.text(raw, "document_id")?, title: sre.json.text(raw, "title")?, source_ref: sre.json.text(raw, "source_ref")?, chunks }
+    must(is_slug(d.document_id) && sre.json.sized(d.title, 1, 300) && sre.json.sized(d.source_ref, 1, 500))?
+    d
+}
+
+/// A closed body for one version. Repeated documents or chunks are invalid, not a conflict.
+priv fn bok_body(raw: std.json.Value) -> BokBody fails { sre.json.Invalid } {
+    sre.json.closed(raw, ["collection_id", "version", "display_name", "description", "documents"])?
+    let .Some(.List(items)) = sre.json.member(raw, "documents") else { fail sre.json.Invalid {} }
+    must(items.len() >= 1 && items.len() <= MAX_DOCUMENTS)?
+    let documents: Vec<BokDocument> = []
+    for i in 0..items.len() {
+        let d = document_body(items.get(i))?
+        for seen in documents { must(seen.document_id != d.document_id)? }
+        documents.push(d)
+    }
+    let b = BokBody { collection_id: sre.json.text(raw, "collection_id")?, version: sre.json.text(raw, "version")?, display_name: sre.json.text(raw, "display_name")?, description: sre.json.text(raw, "description")?, documents }
+    must(is_slug(b.collection_id) && is_version(b.version) && sre.json.sized(b.display_name, 1, 200) && sre.json.sized(b.description, 0, 500))?
+    b
+}
+
+/// The digest of a version's whole content, with the owner and visibility the server sets.
+priv fn bundle_digest(b: BokBody) -> str {
+    let o = std.json.object()
+    if sre.json.tree(b) is .Object { keys, values } {
+        for i in 0..keys.len() { o.push(keys.get(i), values.get(i)) }
+    }
+    o.push("owner_id", .Str(BOK_OWNER.clone()))
+    o.push("visibility", .Str("private"))
+    sre.json.sha256_text(sre.json.canonical_utf8(o.finish()))
+}
+
+priv fn document_digest(d: BokDocument) -> str {
+    let parts: Vec<str> = []
+    for k in d.chunks { parts.push(k.content.clone()) }
+    sre.json.sha256_text(std.text.join(parts, "\n"))
+}
+
+pub fn publish_bok(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sql.Error } {
+    let key = idempotency_key(req)?
+    let raw = body(req)?
+    let b = bok_body(raw) catch { _ => fail invalid() }
+    let a = admit(mut c, req, BOK_PUBLISH)?
+    let bound = sre.gate.binding(a, "POST", "/v1/bok/collections/versions", key, sre.json.sha256(sre.json.tree(b)), "${b.collection_id}@${b.version}")
+    let author = a.caller.principal.clone()
+    let made: Made = try {
+        sql.tx { mut tx => provide { sql.InTx(tx.id()) } { bok_once(mut c, bound, b, author)? } }?
+    } catch {
+        sre.gate.KeyConflict {} => fail idempotency_conflict()
+        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail status_conflict()
+        e => fail e
+    }
+    http.Response.json(made.status, made.payload)
+}
+
+/// 201 for a version published now, 200 for one already there or a replay. Each is audited here.
+priv fn bok_once(mut c: sre.gate.Call, bound: sre.gate.Binding, b: BokBody, author: sre.gate.Principal) -> Made
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sre.gate.KeyConflict, sql.Error } {
+    if bound.claim()? is .Some(replay) {
+        record(mut c, BOK_PUBLISH, 200)?
+        return Made { status: 200, payload: replay.payload.clone(), replayed: true }
+    }
+    // Only an active human publishes: an agent proposes and a person accepts.
+    if author.kind != "human" { fail sre.gate.refusal(403, "resource_unavailable", "Resource unavailable.").at("authorization").stop() }
+    let status: u16 = if publish_bundle(b, author.principal_id, "console")? { 201 } else { 200 }
+    let chunks: u64 = 0
+    for d in b.documents { chunks += d.chunks.len() }
+    let payload = sre.json.tree(BokSummary {
+        resource_id: "${b.collection_id}@${b.version}",
+        collection_id: b.collection_id.clone(),
+        version: b.version.clone(),
+        owner_id: BOK_OWNER.clone(),
+        display_name: b.display_name.clone(),
+        description: b.description.clone(),
+        visibility: "private",
+        status: "active",
+        document_count: b.documents.len(),
+        chunk_count: chunks,
+    })
+    bound.remember(payload)?
+    record(mut c, BOK_PUBLISH, status)?
+    Made { status, payload }
+}
+
+priv fn find_bok(collection_id: str, version: str) -> Option<BokVersionRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT owner_id, display_name, description, visibility, status, manifest_sha256, published_by, origin FROM bok_collection_versions WHERE collection_id = $collection_id AND version = $version".query_opt<BokVersionRow>()?
+}
+
+/// Ingests, activates and lists one version in the catalog; false when it was already there.
+/// Other content under the same version, or another entry in the catalog, conflicts.
+priv fn publish_bundle(b: BokBody, author: str, origin: str) -> bool needs { sql.Db } fails { sre.gate.Refused, sql.Error } {
+    let digest = bundle_digest(b)
+    let created = false
+    if find_bok(b.collection_id, b.version)? is .Some(kept) {
+        if kept.manifest_sha256 != digest || !same_children(b)? { fail status_conflict() }
+        // Only a ready or active version can be activated; publishing does not bring back a withdrawn one.
+        if kept.status != "ready" && kept.status != "active" { fail sql.Error.Internal }
+        let _ = sql"UPDATE bok_collection_versions SET status = 'active', updated_at = now() WHERE collection_id = ${b.collection_id} AND version = ${b.version}".exec()?
+    } else {
+        insert_bundle(b, digest, author, origin)?
+        created = true
+    }
+    let id = "${b.collection_id}@${b.version}"
+    let _ = sql"UPDATE resources SET status = 'active', updated_at = now() WHERE resource_type = 'bok_collection' AND resource_id = $id".exec()?
+    let .Some(entry) = find_entry("bok_collection", id)? else {
+        let _ = sql"INSERT INTO resources (resource_type, resource_id, status, owner_id, source, source_ref, display_name, visibility, description, tags) VALUES ('bok_collection', $id, 'active', $BOK_OWNER, 'bok', $id, ${b.display_name}, 'private', ${b.description}, ${"[\"bok\"]"})".exec()?
+        return true
+    }
+    let tags = sre.json.parse(std.bytes.of_str(entry.tags ?? "null")) ?? std.json.Value.Null
+    let same = (entry.owner_id ?? "") == BOK_OWNER && (entry.source ?? "") == "bok" && (entry.source_ref ?? "") == id
+        && (entry.display_name ?? "") == b.display_name && (entry.visibility ?? "") == "private"
+        && (entry.description ?? "") == b.description && sre.json.canonical(tags) == "[\"bok\"]"
+    if !same { fail status_conflict() }
+    created
+}
+
+priv fn insert_bundle(b: BokBody, digest: str, author: str, origin: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO bok_collection_versions (collection_id, version, owner_id, status, manifest_sha256, display_name, description, visibility, created_at, updated_at, published_by, origin) VALUES (${b.collection_id}, ${b.version}, $BOK_OWNER, 'active', $digest, ${b.display_name}, ${b.description}, 'private', now(), now(), $author, $origin)".exec()?
+    for d in b.documents {
+        let _ = sql"INSERT INTO bok_documents (collection_id, version, document_id, title, source_ref, content_sha256) VALUES (${b.collection_id}, ${b.version}, ${d.document_id}, ${d.title}, ${d.source_ref}, ${document_digest(d)})".exec()?
+        for k in d.chunks {
+            let _ = sql"INSERT INTO bok_section_chunks (collection_id, version, document_id, section_id, chunk_index, content) VALUES (${b.collection_id}, ${b.version}, ${d.document_id}, ${k.section_id}, ${k.chunk_index}, ${k.content})".exec()?
+        }
+    }
+}
+
+/// Whether the stored documents and chunks are the bundle's own, whatever their order.
+priv fn same_children(b: BokBody) -> bool needs { sql.Db } fails { sql.Error } {
+    let want: Vec<str> = []
+    for d in b.documents {
+        want.push(line([d.document_id.clone(), d.title.clone(), d.source_ref.clone(), document_digest(d)]))
+        for k in d.chunks { want.push(line([d.document_id.clone(), k.section_id.clone(), "${k.chunk_index}", k.content.clone(), "chunk"])) }
+    }
+    let have: Vec<str> = []
+    for d in document_rows(b.collection_id, b.version, 1_000_000)? { have.push(line([d.document_id.clone(), d.title.clone(), d.source_ref.clone(), d.content_sha256.clone()])) }
+    for k in chunk_rows(b.collection_id, b.version, 1_000_000)? { have.push(line([k.document_id.clone(), k.section_id.clone(), "${k.chunk_index}", k.content.clone(), "chunk"])) }
+    want.sort()
+    have.sort()
+    want == have
+}
+
+/// One stored or expected row as comparable text.
+priv fn line(parts: Vec<str>) -> str { std.json.encode(parts) }
+
+priv fn document_rows(collection_id: str, version: str, limit: i64) -> Vec<BokDocumentRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT document_id, title, source_ref, content_sha256 FROM bok_documents WHERE collection_id = $collection_id AND version = $version ORDER BY document_id LIMIT $limit".query_as<BokDocumentRow>()?
+}
+
+priv fn chunk_rows(collection_id: str, version: str, limit: i64) -> Vec<BokChunkRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT document_id, section_id, chunk_index, content FROM bok_section_chunks WHERE collection_id = $collection_id AND version = $version ORDER BY document_id, section_id, chunk_index LIMIT $limit".query_as<BokChunkRow>()?
+}
+
+/// The owner's view of one version, bounded by the publication limits.
+pub fn get_bok(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let collection_id = sre.wire.param(req, 0)
+    let version = sre.wire.param(req, 1)
+    if !is_slug(collection_id) || !is_version(version) { fail invalid() }
+    let _ = admit(mut c, req, BOK_READ)?
+    let r = find_bok(collection_id, version)? ?? fail not_found()
+    let chunks = chunk_rows(collection_id, version, (MAX_DOCUMENTS * MAX_CHUNKS).to_i64())?
+    let documents: Vec<BokDocument> = []
+    let count: u64 = 0
+    for d in document_rows(collection_id, version, MAX_DOCUMENTS.to_i64())? {
+        let own: Vec<BokChunk> = []
+        for k in chunks {
+            if k.document_id == d.document_id && own.len() < MAX_CHUNKS { own.push(BokChunk { section_id: k.section_id.clone(), chunk_index: k.chunk_index, content: k.content.clone() }) }
+        }
+        count += own.len()
+        documents.push(BokDocument { document_id: d.document_id.clone(), title: d.title.clone(), source_ref: d.source_ref.clone(), chunks: own })
+    }
+    http.Response.json(200, BokVersion {
+        resource_id: "$collection_id@$version",
+        collection_id,
+        version,
+        owner_id: r.owner_id,
+        display_name: r.display_name,
+        description: r.description,
+        visibility: r.visibility,
+        status: r.status,
+        document_count: documents.len(),
+        chunk_count: count,
+        published_by: r.published_by,
+        origin: r.origin,
+        documents,
+    })
+}

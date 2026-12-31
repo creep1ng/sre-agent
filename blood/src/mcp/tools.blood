@@ -1,0 +1,168 @@
+/// The two governed tools: what each accepts, and the only shape its result may have.
+namespace sre.mcp
+
+pub const TOOL_IDS: [str; 2] = ["query_prometheus", "query_elasticsearch"]
+
+priv const PROMETHEUS_SCHEMA: str = r#"{"additionalProperties": false, "properties": {"datasource_uid": {"pattern": "^webstore-metrics$", "title": "Datasource Uid", "type": "string"}, "expr": {"maxLength": 4096, "minLength": 1, "title": "Expr", "type": "string"}, "query_type": {"pattern": "^instant$", "title": "Query Type", "type": "string"}, "end_time": {"pattern": "^(now|now-[1-9][0-9]*[smhd])$", "title": "End Time", "type": "string"}}, "required": ["datasource_uid", "expr", "query_type", "end_time"], "title": "PrometheusQuery", "type": "object"}"#
+priv const ELASTICSEARCH_SCHEMA: str = r#"{"additionalProperties": false, "properties": {"datasource_uid": {"pattern": "^webstore-logs$", "title": "Datasource Uid", "type": "string"}, "index": {"pattern": "^otel-logs-\\*$", "title": "Index", "type": "string"}, "query": {"description": "Lucene query over OpenTelemetry log records. The service is in resource.service.name; quote it: resource.service.name:\"checkout\", resource.service.name:\"frontend-proxy\". The message is in body and the level in severity.text, which can stay INFO while requests fail: query the service alone first and narrow it only after seeing documents.", "maxLength": 4096, "minLength": 1, "title": "Query", "type": "string"}, "start_time": {"pattern": "^now-[1-9][0-9]*[smhd]$", "title": "Start Time", "type": "string"}, "end_time": {"pattern": "^now$", "title": "End Time", "type": "string"}, "limit": {"maximum": 100, "minimum": 1, "title": "Limit", "type": "integer"}}, "required": ["datasource_uid", "index", "query", "start_time", "end_time", "limit"], "title": "ElasticsearchQuery", "type": "object"}"#
+
+pub fn input_schema(tool_id: str) -> std.json.Value {
+    sre.json.parse(if tool_id == "query_prometheus" { PROMETHEUS_SCHEMA } else { ELASTICSEARCH_SCHEMA }) ?? std.json.Value.Null
+}
+
+/// `now-[1-9][0-9]*[smhd]`
+priv fn is_ago(s: str) -> bool {
+    if s.len() < 6 || !s.starts_with("now-") || s.byte(4) == '0' { return false }
+    let unit = s.byte(s.len() - 1)
+    sre.responses.digits_only(s[4..s.len() - 1]) && (unit == 's' || unit == 'm' || unit == 'h' || unit == 'd')
+}
+
+priv fn exactly(raw: std.json.Value, name: str, want: str) fails { sre.json.Invalid } {
+    if sre.json.text(raw, name)? != want { fail sre.json.Invalid {} }
+}
+
+/// The upstream arguments of a tool's closed input.
+pub fn upstream_arguments(tool_id: str, raw: std.json.Value) -> std.json.Value fails { sre.json.Invalid } {
+    let o = std.json.object()
+    let end = sre.json.text(raw, "end_time")?
+    match tool_id {
+        "query_prometheus" => {
+            sre.json.closed(raw, ["datasource_uid", "expr", "query_type", "end_time"])?
+            exactly(raw, "datasource_uid", "webstore-metrics")?
+            exactly(raw, "query_type", "instant")?
+            let expr = sre.json.text(raw, "expr")?
+            if !sre.json.sized(expr, 1, 4096) || !(end == "now" || is_ago(end)) { fail sre.json.Invalid {} }
+            o.push("datasourceUid", .Str("webstore-metrics"))
+            o.push("expr", .Str(expr))
+            o.push("queryType", .Str("instant"))
+            o.push("endTime", .Str(end))
+        }
+        "query_elasticsearch" => {
+            sre.json.closed(raw, ["datasource_uid", "index", "query", "start_time", "end_time", "limit"])?
+            exactly(raw, "datasource_uid", "webstore-logs")?
+            exactly(raw, "index", "otel-logs-*")?
+            exactly(raw, "end_time", "now")?
+            let query = sre.json.text(raw, "query")?
+            let start = sre.json.text(raw, "start_time")?
+            let limit = sre.json.nullable_int(raw, "limit")? ?? fail sre.json.Invalid {}
+            if !sre.json.sized(query, 1, 4096) || !is_ago(start) || limit < 1 || limit > 100 { fail sre.json.Invalid {} }
+            o.push("datasourceUid", .Str("webstore-logs"))
+            o.push("index", .Str("otel-logs-*"))
+            o.push("query", .Str(query))
+            o.push("startTime", .Str(start))
+            o.push("endTime", .Str("now"))
+            o.push("limit", std.json.Value.from_i64(limit))
+        }
+        _ => fail sre.json.Invalid {}
+    }
+    o.finish()
+}
+
+/// The published result in a server's answer.
+pub fn published(tool_id: str, answer: std.json.Value) -> std.json.Value fails { CallFailure } {
+    let payload = unwrapped(answer)?
+    let result = if tool_id == "query_prometheus" { metrics(payload) } else { documents(payload) }
+    result ?? fail .Invalid("mcp_result_invalid")
+}
+
+/// The payload under the JSON-RPC envelope and the tool's text content.
+priv fn unwrapped(answer: std.json.Value) -> std.json.Value fails { CallFailure } {
+    if sre.json.member(answer, "error") is .Some(_) { fail .Invalid("mcp_rpc_error") }
+    let payload = answer.clone()
+    if sre.json.member(answer, "jsonrpc") is .Some(_) && sre.json.member(answer, "result") is .Some(result) { payload = result.clone() }
+    if sre.json.member(payload, "isError") is .Some(.Bool(true)) { fail .Invalid("mcp_tool_error") }
+    let .Some(.List(content)) = sre.json.member(payload, "content") else { return payload }
+    for i in 0..content.len() {
+        if !(content.get(i) is .Object { .. }) { continue }
+        // Only the first entry counts.
+        let .Some(.Str(text)) = sre.json.member(content.get(i), "text") else { break }
+        return sre.responses.loose_json(std.bytes.of_str(text), "null") ?? fail .Invalid("mcp_content_invalid")
+    }
+    fail .Invalid("mcp_content_invalid")
+}
+
+/// Up to `most` items that are all objects.
+priv fn objects(v: std.json.Value, most: u64) -> bool {
+    let .List(items) = v else { return false }
+    if items.len() > most { return false }
+    for i in 0..items.len() { if !(items.get(i) is .Object { .. }) { return false } }
+    true
+}
+
+/// Up to 16 warnings of up to 500 characters.
+priv fn are_warnings(v: std.json.Value) -> bool {
+    let .List(items) = v else { return false }
+    if items.len() > 16 { return false }
+    for i in 0..items.len() { if items.get(i) is .Str(s) { if !sre.json.sized(s, 0, 500) { return false } } else { return false } }
+    true
+}
+
+/// A `[time, "value"]` pair.
+priv fn is_sample(v: std.json.Value) -> bool {
+    let .List(items) = v else { return false }
+    items.len() == 2 && items.get(0) is .Number(_) && items.get(1) is .Str(_)
+}
+
+/// Whether a sample's parts are in bounds: a finite time and a short value.
+priv fn is_sound(v: std.json.Value) -> bool {
+    let .List(items) = v else { return false }
+    let .Number(time) = items.get(0) else { return false }
+    let .Str(value) = items.get(1) else { return false }
+    if !sre.json.sized(value, 0, 256) { return false }
+    if sre.responses.is_whole(time) { return true }
+    let seconds = std.num.parse_f64(time.text) catch { _ => return false }
+    seconds - seconds == 0.0
+}
+
+priv fn metrics(payload: std.json.Value) -> Option<std.json.Value> {
+    let outer = sre.json.member(payload, "warnings")
+    let inner = payload.clone()
+    if sre.json.member(payload, "data") is .Some(data) && data is .Object { .. } { inner = data.clone() }
+    let own: Option<std.json.Value> = .None
+    let result = match sre.json.member(inner, "result") {
+        .Some(found) => {
+            own = sre.json.member(inner, "warnings")
+            found
+        }
+        .None => match sre.json.member(inner, "data") { .Some(found) => found, .None => return .None }
+    }
+    let kind = match sre.json.member(inner, "resultType") {
+        .None | .Some(.Null) => if is_sample(result) { "indeterminate" } else { "vector" }
+        .Some(.Str(given)) => given.clone()
+        _ => return .None
+    }
+    let fits = if is_sample(result) { is_sound(result) && sre.json.one_of(kind, ["indeterminate", "scalar", "string"]) }
+        else { objects(result, 1000) && sre.json.one_of(kind, ["matrix", "vector"]) }
+    let none: Vec<str> = []
+    let warnings = if outer is .Some(w) { w.clone() } else if own is .Some(w) { w.clone() } else { sre.json.tree(none) }
+    if !fits || !are_warnings(warnings) { return .None }
+    let o = std.json.object()
+    o.push("result_type", .Str(kind))
+    o.push("result", result)
+    o.push("warnings", warnings)
+    .Some(o.finish())
+}
+
+priv fn documents(payload: std.json.Value) -> Option<std.json.Value> {
+    let none: Vec<str> = []
+    let empty = sre.json.tree(none)
+    let found = payload.clone()
+    let total: Option<std.json.Value> = .None
+    let warnings = empty.clone()
+    if payload is .Object { .. } {
+        found = if sre.json.member(payload, "documents") is .Some(d) { d.clone() } else if sre.json.member(payload, "hits") is .Some(h) { h.clone() } else { empty }
+        total = sre.json.member(payload, "total")
+        if sre.json.member(payload, "warnings") is .Some(w) { warnings = w.clone() }
+    }
+    if !objects(found, 100) || !are_warnings(warnings) { return .None }
+    let count = match total {
+        .None => std.json.Value.from_u64(found.len())
+        .Some(.Number(n)) if sre.responses.is_whole(n) && (!n.text.starts_with("-") || n.text == "-0") => std.json.Value.Number(n.clone())
+        _ => return .None
+    }
+    let o = std.json.object()
+    o.push("total", count)
+    o.push("documents", found)
+    o.push("warnings", warnings)
+    .Some(o.finish())
+}

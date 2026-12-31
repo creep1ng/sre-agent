@@ -1,0 +1,22 @@
+/// What agents read (route ids 200 to 299): resolved skills and Body of Knowledge content. Each
+/// route audits its own answers.
+namespace sre.knowledge
+
+priv const RESOLVE: u32 = 200
+priv const SEARCH: u32 = 201
+priv const CHUNK: u32 = 202
+
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let work = http.BodyPlan.Worker {}
+    b.add_with_plan(.Get, "/v1/skills/{skill_id}/{version}/resolve", RESOLVE, work)?
+    b.add_with_plan(.Post, "/v1/bok/collections/{collection_id}/versions/{version}/search", SEARCH, work)?
+    b.add_with_plan(.Get, "/v1/bok/collections/{collection_id}/versions/{version}/chunks/{document_id}/{section_id}/{chunk_index}", CHUNK, work)?
+}
+
+pub fn answer(route: u32, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    match route {
+        RESOLVE => resolve_skill(req)
+        _ => retrieve(route, req)
+    }
+}

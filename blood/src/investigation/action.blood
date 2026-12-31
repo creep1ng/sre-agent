@@ -1,0 +1,191 @@
+/// The model's reply as exactly one valid action. The reply is untrusted: anything else is
+/// rejected with the reasons the model is told.
+namespace sre.investigation
+
+/// Why a reply is not usable. `operation` marks a mitigation that names no operation its
+/// service can run.
+@derive(Eq, Show)
+pub struct BadOutput { pub why: str, pub operation: bool = false }
+
+/// A validated action; `v` holds its members.
+pub struct Action { pub name: str, pub v: std.json.Value }
+
+pub fn Action.is(a: Action, name: str) -> bool { a.name == name }
+pub fn Action.text(a: Action, key: str) -> str { sre.doc.str_at(a.v, key) ?? "" }
+pub fn Action.cited(a: Action) -> Vec<str> { strings(a.v, "supporting_evidence") }
+
+pub fn strings(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in sre.doc.items_at(v, key) { if i is .Str(s) { out.push(s.clone()) } }
+    out
+}
+
+priv const NAMES: str = "'use_tool', 'search_bok', 'propose_hypothesis', 'propose_mitigation', 'request_human', 'conclude', 'verify_mitigation'"
+priv const EVIDENCE_PATTERN: str = "^ev_[a-z0-9_-]{1,60}$$"
+
+/// The rules of one action, collected in the order its fields are declared.
+struct Rules { v: std.json.Value, action: str, known: Vec<str>, problems: Vec<str> }
+
+priv fn Rules.bad(mut r: Rules, at: str, why: str) { r.problems.push("${r.action}.$at: $why") }
+
+priv fn Rules.sized(mut r: Rules, at: str, value: Option<std.json.Value>, most: u64) {
+    match value {
+        .None => r.bad(at, "Field required")
+        .Some(.Str(s)) => if s.is_empty() { r.bad(at, "String should have at least 1 character") } else if !sre.json.sized(s, 1, most) { r.bad(at, "String should have at most $most characters") }
+        _ => r.bad(at, "Input should be a valid string")
+    }
+}
+
+priv fn Rules.text(mut r: Rules, key: str, most: u64) {
+    r.known.push(key.clone())
+    r.sized(key, sre.doc.get(r.v, key), most)
+}
+
+priv fn Rules.level(mut r: Rules, key: str) {
+    r.known.push(key.clone())
+    if !sre.doc.has(r.v, key) { r.bad(key, "Field required") }
+    else if !sre.json.one_of(sre.doc.str_at(r.v, key) ?? "", ["low", "medium", "high"]) { r.bad(key, "Input should be 'low', 'medium' or 'high'") }
+}
+
+pub fn is_tagged_id(s: str, prefix: str) -> bool {
+    s.starts_with(prefix) && s.len() > prefix.len() && s.len() <= prefix.len() + 60
+        && sre.vocabulary.all(s, { c => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' })
+}
+
+priv fn Rules.evidence(mut r: Rules, least: u64) {
+    let key = "supporting_evidence"
+    r.known.push(key.clone())
+    match sre.doc.get(r.v, key) {
+        .None => if least > 0 { r.bad(key, "Field required") }
+        .Some(.List(items)) => {
+            if items.len() < least { r.bad(key, "List should have at least 1 item after validation, not 0") }
+            for i in 0..items.len() {
+                if !(items.get(i) is .Str(_)) { r.bad("$key.$i", "Input should be a valid string") }
+                else if items.get(i) is .Str(s) && !is_tagged_id(s, "ev_") { r.bad("$key.$i", "String should match pattern '$EVIDENCE_PATTERN'") }
+            }
+        }
+        _ => r.bad(key, "Input should be a valid list")
+    }
+}
+
+priv fn Rules.operation(mut r: Rules) {
+    r.known.push("operation")
+    let o = sre.doc.get(r.v, "operation") ?? return
+    if o is .Null { return }
+    if !sre.doc.is_object(o) { return r.bad("operation", "Input should be a valid dictionary or instance of ProposedOperation") }
+    r.sized("operation.service", sre.doc.get(o, "service"), 200)
+    r.sized("operation.operation", sre.doc.get(o, "operation"), 100)
+    let parameters = sre.doc.get(o, "parameters") ?? std.json.object().finish()
+    if !sre.doc.is_object(parameters) { r.bad("operation.parameters", "Input should be a valid dictionary") }
+    for key in sre.doc.keys(parameters) { r.sized("operation.parameters.$key", sre.doc.get(parameters, key), 128) }
+    for key in sre.doc.keys(o) { if !sre.json.one_of(key, ["service", "operation", "parameters"]) { r.bad("operation.$key", "Extra inputs are not permitted") } }
+}
+
+/// Without the one Markdown fence a reply may be wrapped in.
+priv fn unfenced(text: str) -> str {
+    let t = text.trim().clone()
+    if !t.starts_with("```") || !t.ends_with("\n```") || t.len() < 8 { return t }
+    let line = t.find("\n") catch { _ => return t }
+    let mark = t[3..line].trim().clone()
+    if (mark != "" && mark != "json") || line + 1 > t.len() - 4 { return t }
+    t[line + 1..t.len() - 4].clone()
+}
+
+/// Where a reply stops being JSON: inside a misspelled literal, or at its first character.
+priv fn not_json(s: str) -> str {
+    for literal in ["null", "true", "false"] {
+        if s.is_empty() || s.byte(0) != literal.byte(0) { continue }
+        let at: u64 = 1
+        while at < literal.len() && at < s.len() && s.byte(at) == literal.byte(at) { at += 1 }
+        if at < literal.len() { return "expected ident at line 1 column ${at + 1}" }
+    }
+    "expected value at line 1 column 1"
+}
+
+pub fn parse_action(text: str) -> Action fails { BadOutput } {
+    let body = unfenced(text)
+    let v = sre.json.parse(std.bytes.of_str(body)) ?? fail BadOutput { why: "output: Invalid JSON: ${not_json(body)}" }
+    if !sre.doc.is_object(v) { fail BadOutput { why: "output: Input should be a valid dictionary or object to extract fields from" } }
+    let name = sre.doc.str_at(v, "action") ?? fail BadOutput { why: "output: Unable to extract tag using discriminator 'action'" }
+    let r = Rules { v: v.clone(), action: name.clone(), known: ["action"], problems: [] }
+    match name {
+        "use_tool" => {
+            r.text("tool", 200)
+            r.known.push("arguments")
+            if !(sre.doc.get(v, "arguments") is .None | .Some(.Object { .. })) { r.bad("arguments", "Input should be a valid dictionary") }
+        }
+        "search_bok" => {
+            r.known.push("collection")
+            match sre.doc.get(v, "collection") {
+                .None => r.bad("collection", "Field required")
+                .Some(.Str(s)) => if !is_collection(s) { r.bad("collection", "String should match pattern '^[a-z0-9][a-z0-9-]{0,99}@[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$$'") }
+                _ => r.bad("collection", "Input should be a valid string")
+            }
+            r.text("query", 300)
+        }
+        "propose_hypothesis" => {
+            r.text("statement", 4000)
+            r.level("confidence")
+            r.evidence(1)
+            // A verdict or a title that is not valid is dropped where it is read, never retried.
+            r.known.push("verdicts")
+            r.known.push("title")
+        }
+        "propose_mitigation" => {
+            r.text("description", 4000)
+            r.known.push("steps")
+            match sre.doc.get(v, "steps") {
+                .None => r.bad("steps", "Field required")
+                .Some(.List(items)) => {
+                    if items.len() == 0 { r.bad("steps", "List should have at least 1 item after validation, not 0") }
+                    for i in 0..items.len() { r.sized("steps.$i", .Some(items.get(i).clone()), 1000) }
+                }
+                _ => r.bad("steps", "Input should be a valid list")
+            }
+            r.level("risk")
+            r.text("verification_check", 2000)
+            r.known.push("based_on_hypothesis")
+            match sre.doc.get(v, "based_on_hypothesis") {
+                .None | .Some(.Null) => ()
+                .Some(.Str(s)) => if !is_tagged_id(s, "hyp_") { r.bad("based_on_hypothesis", "String should match pattern '^hyp_[a-z0-9_-]{1,60}$$'") }
+                _ => r.bad("based_on_hypothesis", "Input should be a valid string")
+            }
+            r.operation()
+        }
+        "request_human" => r.text("reason", 2000)
+        "conclude" => {
+            r.text("summary", 4000)
+            r.evidence(0)
+        }
+        "verify_mitigation" => {
+            r.known.push("passed")
+            match sre.doc.get(v, "passed") { .None => r.bad("passed", "Field required"), .Some(.Bool(_)) => (), _ => r.bad("passed", "Input should be a valid boolean") }
+            r.text("summary", 4000)
+            r.evidence(1)
+        }
+        _ => fail BadOutput { why: "output: Input tag '$name' found using 'action' does not match any of the expected tags: $NAMES" }
+    }
+    let problems: Vec<str> = []
+    for key in sre.doc.keys(v) { if !r.known.contains(key) { problems.push("$name.$key: Extra inputs are not permitted") } }
+    problems.append_cloned(r.problems)
+    if !problems.is_empty() {
+        problems.truncate(3)
+        fail BadOutput { why: std.text.join(problems, "; ") }
+    }
+    Action { name, v }
+}
+
+/// `^[a-z0-9][a-z0-9-]{0,99}@[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$`
+pub fn is_collection(s: str) -> bool {
+    let at = s.find("@") catch { _ => return false }
+    let id = s[0..at].clone()
+    let version = s[at + 1..].clone()
+    is_part(id) && version.len() >= 1 && version.len() <= 64 && !sre.json.one_of(version[0..1], [".", "+", "-"]) && sre.vocabulary.all(version, { c => is_version_byte(c) })
+}
+priv fn is_version_byte(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '.' || c == '+' || c == '-' }
+
+test "a fenced reply is read, and a bad one names its first three problems" {
+    assert parse_action("```json\n{\"action\": \"request_human\", \"reason\": \"x\"}\n```")?.name == "request_human"
+    let e = try parse_action(r#"{"action":"propose_hypothesis","statement":"","confidence":"sure","supporting_evidence":[],"zzz":1}"#)
+    assert e is .Err(b) && b.why == "propose_hypothesis.zzz: Extra inputs are not permitted; propose_hypothesis.statement: String should have at least 1 character; propose_hypothesis.confidence: Input should be 'low', 'medium' or 'high'"
+}

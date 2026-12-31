@@ -1,0 +1,291 @@
+/// Runs an investigation over an incident and records what it found.
+namespace sre.investigation
+
+priv fn as_turns(d: Dispatch, r: Result, offset: i64) -> Vec<sre.incident.Turn> {
+    let out: Vec<sre.incident.Turn> = []
+    let n = offset
+    for s in r.steps {
+        out.push(sre.incident.Turn {
+            turn_id: s.turn_id.clone(), incident_id: d.incident_id.clone(), run_id: d.run_id.clone(), task_id: .Some("task_${s.turn_id[5..]}"), sequence: n,
+            content: sre.incident.Json { value: sre.doc.object([
+                ("assembled_input", sre.doc.text(s.input)), ("model_output", sre.doc.opt(s.output)), ("tool_invocation", if s.tool is .Some(t) { t.clone() } else { .Null }), ("request_id", sre.doc.text(s.request_id)),
+            ]) },
+            occurred_at: s.at,
+        })
+        n += 1
+    }
+    out
+}
+
+priv fn last_turn(r: Result) -> Option<str> { if r.steps.is_empty() { .None } else { .Some(r.steps[r.steps.len() - 1].turn_id.clone()) } }
+
+/// The incident's evidence with what this result adds, each item once.
+priv fn merged(state: std.json.Value, r: Result) -> std.json.Value {
+    let all = sre.doc.items_at(state, "evidence")
+    for e in r.evidence { if !all.any({ k => sre.doc.str_at(k, "evidence_id") == .Some(e.id.clone()) }) { all.push(e.document(true)) } }
+    sre.doc.list(all)
+}
+
+priv fn hypothesis_patch(state: std.json.Value, r: Result, a: Action) -> std.json.Value needs { std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let h = sre.doc.object([
+        ("hypothesis_id", sre.doc.text(sre.incident.mint("hyp")?)), ("statement", sre.doc.text(a.text("statement"))), ("confidence", sre.doc.text(a.text("confidence"))),
+        ("status", sre.doc.text("open")), ("supporting_evidence", sre.doc.get(a.v, "supporting_evidence") ?? .Null), ("created_by", sre.doc.text("agent")),
+        ("created_at", sre.doc.text(sre.time.now().isoformat())),
+    ])
+    // The one piece of model output a safe projection shows: recorded only when valid.
+    if sre.incident.clean_title(sre.doc.get(a.v, "title") ?? .Null) is .Some(title) { sre.doc.set(mut h, "title", sre.doc.text(title)) }
+    let all = sre.doc.items_at(state, "hypotheses")
+    all.push(h)
+    sre.doc.object([("hypotheses", sre.doc.list(all)), ("evidence", merged(state, r))])
+}
+
+priv fn result_event(r: Result, a: Action, now: sre.time.Ts, state: str, patch: Option<std.json.Value>) -> sre.incident.EventDraft needs { std.sys.Random } fails { sql.Error } {
+    let o = std.json.object()
+    o.push("action", sre.doc.text(a.name))
+    o.push("evidence_ids", sre.doc.list(r.evidence.map({ e => sre.doc.text(e.id) })))
+    let fields: Vec<str> = match a.name {
+        "propose_hypothesis" => ["statement", "confidence", "supporting_evidence"]
+        "propose_mitigation" => ["based_on_hypothesis"]
+        "conclude" => ["summary", "supporting_evidence"]
+        "request_human" => ["reason"]
+        _ => ["passed", "summary", "supporting_evidence"]
+    }
+    for f in fields { o.push(f, sre.doc.get(a.v, f) ?? (if f == "supporting_evidence" { sre.doc.list([]) } else { .Null })) }
+    let payload = sre.doc.object([("state", sre.doc.text(state)), ("outcome", o.finish())])
+    if patch is .Some(p) { sre.doc.set(mut payload, "incident_patch", p) }
+    sre.doc.set(mut payload, "evidence_references", sre.doc.list(r.evidence.map({ e => e.document(false) })))
+    sre.doc.set(mut payload, "request_id", if r.steps.is_empty() { .Null } else { sre.doc.text(r.steps[r.steps.len() - 1].request_id) })
+    sre.incident.EventDraft { event_id: sre.incident.mint("evt")?, kind: "investigation_result", payload, occurred_at: now, turn_id: last_turn(r) }
+}
+
+/// The transition an outcome asks for, with its inputs; `None` when it moves nothing.
+priv fn transition_for(state: std.json.Value, r: Result, a: Action) -> Option<(str, str, std.json.Value)> needs { std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    match a.name {
+        "propose_hypothesis" => {
+            if r.remaining < 1 { return .None }
+            .Some(("continue_investigation", "continue_investigation", sre.doc.object([("remaining_step_budget", sre.doc.int(r.remaining.to_i64())), ("incident_patch", hypothesis_patch(state, r, a)?)])))
+        }
+        "propose_mitigation" => {
+            let m = sre.doc.object([
+                ("mitigation_id", sre.doc.text(sre.incident.mint("mit")?)), ("description", sre.doc.text(a.text("description"))), ("steps", sre.doc.get(a.v, "steps") ?? .Null),
+                ("risk", sre.doc.text(a.text("risk"))), ("verification_check", sre.doc.text(a.text("verification_check"))), ("approval_status", sre.doc.text("pending")),
+                ("execution_mode", sre.doc.text("simulated")), ("based_on_hypothesis", sre.doc.opt(sre.doc.str_at(a.v, "based_on_hypothesis"))),
+            ])
+            if sre.doc.get(a.v, "operation") is .Some(op) && sre.doc.is_object(op) { sre.doc.set(mut m, "operation", full_operation(op)) }
+            sre.doc.set(mut m, "created_by", sre.doc.text("agent"))
+            sre.doc.set(mut m, "created_at", sre.doc.text(sre.time.now().isoformat()))
+            .Some(("propose_mitigation", "propose_mitigation", sre.doc.object([("incident_patch", sre.doc.object([("mitigation_strategy", m), ("evidence", merged(state, r))]))])))
+        }
+        "verify_mitigation" => {
+            // What the verification measured joins the incident's evidence.
+            let inputs = sre.doc.object([("incident_patch", sre.doc.object([("evidence", merged(state, r))]))])
+            if sre.doc.truthy(a.v, "passed") { .Some(("verification_passed", "stable", inputs)) } else { .Some(("verification_failed", "not_stable", inputs)) }
+        }
+        _ => .None
+    }
+}
+
+priv fn as_command(d: Dispatch, id: str, version: i64, t: (str, str, std.json.Value), r: Result, events: Vec<sre.incident.EventDraft>, turns: Vec<sre.incident.Turn>, closes: bool) -> sre.incident.Command {
+    sre.incident.Command {
+        command_id: id.clone(), incident_id: d.incident_id.clone(), run_id: d.run_id.clone(), transition_id: t.0.clone(), actor: "agent",
+        actor_reference: .Some(sre.incident.Actor { principal_id: d.agent.clone() ?? "" }), outcome: .Some(t.1.clone()), expected_version: .Some(version),
+        dispatch_id: if closes { .Some(d.id()) } else { .None }, turn_id: last_turn(r), inputs: t.2.clone(), extra_events: events.clone(), turns: turns.clone(),
+    }
+}
+
+priv fn in_transaction(c: sre.incident.Command) needs { sql.Db, sre.incident.Flow, std.sys.Clock, std.sys.Random } fails { sql.Error, sre.incident.Rejected } {
+    let m = sre.incident.at_now()
+    let _ = sql.tx { mut tx => provide { sql.InTx(tx.id()) } { sre.incident.execute(c, m)? } }?
+}
+
+/// Closed incidents of this service, each linked to its postmortem. Memory is advisory: when it
+/// cannot be read, the run goes on and its receipt says so.
+priv fn recalled(mut d: Dispatch, state: std.json.Value) -> Vec<Evidence> needs { sql.Db, std.sys.Stdio } {
+    let alert = sre.doc.object_at(state, "alert")
+    let found = sre.incident.recall(sre.doc.str_at(alert, "service") ?? "", sre.doc.str_at(sre.doc.object_at(alert, "origin"), "signal"), sre.doc.str_at(alert, "summary") ?? "", d.incident_id) catch { e => {
+        std.sys.Stdio.eprintln("incident memory recall unavailable for run ${d.run_id}: $e")
+        d.note("memory_recall_unavailable")
+        return []
+    } }
+    found.map({ m => Evidence {
+        id: "ev_${m.memory_id}", source: "incident_memory", tool: .Some("memory.recall"), query: .Some("/v1/incidents/${m.incident_id}/postmortem"),
+        summary: sre.incident.cut(m.content, sre.incident.RECALL_CONTENT), collected_at: m.indexed_at,
+    } })
+}
+
+@derive(sql.Row)
+priv struct Collection { resource_id: str }
+
+/// The active knowledge-base versions this identity may search. The knowledge base is not
+/// evidence, so when this fails the run goes on without it.
+priv fn offered_collections(mut d: Dispatch, agent: sre.gate.Caller) -> Vec<str> needs { sql.Db, std.sys.Stdio } {
+    let allowed: Vec<str> = []
+    try {
+        for c in sql"SELECT resource_id FROM resources WHERE resource_type = 'bok_collection' AND status = 'active' ORDER BY resource_id".query_as<Collection>()? {
+            if sre.gate.evaluate(agent.principal, sre.gate.scope("bok.search", "bok_collection", c.resource_id))?.allowed() { allowed.push(c.resource_id.clone()) }
+        }
+    } catch { e => {
+        std.sys.Stdio.eprintln("bok_offer_failed run_id=${d.run_id}: $e")
+        d.note("bok_unavailable")
+        allowed = []
+    } }
+    allowed.sort()
+    d.bok_offered = .Some(allowed.clone())
+    allowed.retain({ c => is_collection(c) })
+    allowed
+}
+
+priv fn tool_ms() -> u64 needs { sre.Runtime } {
+    let seconds = std.num.parse_f64(sre.Runtime.setting("INVESTIGATOR_TOOL_TIMEOUT_SECONDS") ?? "30") catch { _ => 30.0 }
+    (seconds * 1000.0).to_u64()
+}
+
+pub fn language() -> str needs { sre.Runtime } { sre.Runtime.setting("INVESTIGATOR_OUTPUT_LANGUAGE") ?? "es" }
+
+priv fn investigate_run(mut d: Dispatch, g: Gateway, agent: sre.gate.Caller)
+    needs { sql.Db, sre.Runtime, sre.Background, sre.incident.Flow, http.Client, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, sre.incident.Rejected } {
+    let (incident, _) = sre.incident.current(d.incident_id, d.run_id)?
+    let context = project_context(incident.state.value)
+    if !is_investigable(context) { fail sre.incident.Rejected { why: .Precondition } }
+    let discovered = try g.discover()
+    let (tools, discovery_id) = match discovered {
+        .Ok(found) => found.clone()
+        .Err(e) => return finish(d, Ending {
+            status: if e.kind is .Transient { "unknown" } else { "confirmed_failure" }, reason: "mcp_discovery_${e.kind.name()}",
+            request_ids: if e.request_id is .Some(id) { [id.clone()] } else { [] }, denied: e.kind is .Denied,
+        })?
+    }
+    let request = Request { incident_id: d.incident_id.clone(), run_id: d.run_id.clone(), context, tools, language: language() }
+    let offset: i64 = 0
+    if d.verifying {
+        // A verification measures what ran: no knowledge base, operations or memory to propose
+        // from. Its turns follow the ones its run already keeps.
+        request.mitigation = .Some(project_mitigation(sre.doc.object_at(incident.state.value, "mitigation_strategy")))
+        for t in sre.incident.list_turns(d.run_id)? { offset = std.num.max(offset, t.sequence + 1) }
+    } else {
+        request.collections = offered_collections(mut d, agent)
+        match (try sre.execution.offer(sre.doc.str_at(sre.doc.object_at(request.context, "alert"), "service") ?? "")) { .Ok(o) => request.offer = o.clone(), .Err(_) => request.offer_unreadable = true }
+        request.recalled = recalled(mut d, incident.state.value)
+        request.failed = failed_mitigations(d.incident_id)?
+    }
+    let limits = Limits { model_ms: g.model_ms, tool_ms: tool_ms() }
+    let request_ids: Vec<str> = [discovery_id]
+    let mcp_ids: Vec<str> = []
+    let memories = request.recalled.clone()
+    // A cited hypothesis with steps left is recorded and the run goes on with the rest, so the
+    // agent can still propose a mitigation for it.
+    let r = loop {
+        request.recalled = memories.filter({ m => !sre.doc.items_at(request.context, "evidence").any({ e => sre.doc.str_at(e, "evidence_id") == .Some(m.id.clone()) }) })
+        let r = investigate(g, request, limits)?
+        // A recalled memory becomes evidence of this incident only when the outcome cites it.
+        let cited = if r.outcome is .Some(a) { a.cited() } else { [] }
+        r.evidence.retain({ e => cited.contains(e.id) || !memories.any({ m => m.id == e.id }) })
+        for id in r.request_ids { request_ids.push(id.clone()) }
+        for id in r.mcp_request_ids { mcp_ids.push(id.clone()) }
+        if r.steps.any({ s => s.tool is .Some(t) && (sre.doc.str_at(t, "result_summary") ?? "").starts_with(BOK_UNAVAILABLE) }) { d.note("bok_unavailable") }
+        let .Some(a) = r.outcome else { break r }
+        if !(a.is("propose_hypothesis") && r.remaining >= 1) { break r }
+        let turns = as_turns(d, r, offset)
+        let saved = try record_step(d, incident, r, a, turns)
+        match saved {
+            .Ok(next) => { incident = next.clone() }
+            .Err(e) => return finish(d, Ending { status: "unknown", reason: persistence_reason(e.clone()), request_ids, mcp_request_ids: mcp_ids, result_status: .Some(r.status.clone()), turns })?
+        }
+        request.context = project_context(incident.state.value)
+        offset += r.steps.len().to_i64()
+        // A run that got its steps after a refusal does not get them again.
+        if r.steps.len() + r.remaining > limits.max_steps { limits.steps_after_refusal = 0 }
+        limits.max_steps = r.remaining
+    }
+    let turns = as_turns(d, r, offset)
+    let ending = Ending { status: "confirmed_failure", reason: "", request_ids: request_ids.clone(), mcp_request_ids: mcp_ids.clone(), result_status: .Some(r.status.clone()), diagnostic: result_diagnostic(r), turns: turns.clone() }
+    if r.status == "denied" {
+        ending.reason = "governed_call_denied"
+        ending.denied = true
+        return finish(d, ending)?
+    }
+    if r.status == "pre_dispatch_rejected" {
+        ending.reason = "investigation_mcp_contract_rejected"
+        return finish(d, ending)?
+    }
+    let .Some(a) = r.outcome else {
+        ending.status = "unknown"
+        ending.reason = ended_reason(r)
+        return finish(d, ending)?
+    }
+    let stored = try record_outcome(d, incident, r, a, request_ids, mcp_ids, turns)
+    if stored is .Err(e) {
+        ending.status = "unknown"
+        ending.reason = persistence_reason(e)
+        ending.diagnostic = .None
+        finish(d, ending)?
+    }
+}
+
+/// A result that could not be saved: the incident changed meanwhile, or nobody knows.
+priv enum Unsaved { Stale, Uncertain }
+priv fn persistence_reason(e: Unsaved) -> str { match e { .Stale => "stale_incident_snapshot", .Uncertain => "result_persistence_uncertain" } }
+
+priv fn result_diagnostic(r: Result) -> Option<std.json.Value> {
+    let d = r.diagnostic.clone() ?? return .None
+    sre.doc.set(mut d, "turn_count", sre.doc.int(r.steps.len().to_i64()))
+    sre.doc.set(mut d, "collected_evidence_count", sre.doc.int(r.evidence.len().to_i64()))
+    .Some(d)
+}
+
+/// The receipt's reason; a hypothesis rejected for citing no measured data, a tool held past its
+/// timeout and a tool that failed each say so.
+priv fn ended_reason(r: Result) -> str {
+    if r.status == "invalid_output" && r.detail.starts_with(UNMEASURED) { return "investigation_no_measured_evidence" }
+    if r.diagnostic is .Some(d) && sre.doc.str_at(d, "stage") == .Some("tool_timeout") { return "tool_timeout" }
+    if r.status == "upstream_unavailable" && r.detail.starts_with("tool failed:") { return "investigation_tool_unavailable" }
+    "investigation_${r.status}"
+}
+
+/// Records a hypothesis that leaves budget, and gives the incident it made. The dispatch stays
+/// open for the next step.
+priv fn record_step(d: Dispatch, incident: sre.incident.Incident, r: Result, a: Action, turns: Vec<sre.incident.Turn>) -> sre.incident.Incident
+    needs { sql.Db, sre.incident.Flow, std.sys.Clock, std.sys.Random } fails { Unsaved } {
+    try {
+        let event = result_event(r, a, sre.time.now(), d.state(), .None)?
+        let moves = transition_for(incident.state.value, r, a)? ?? fail sql.Error.Internal
+        in_transaction(as_command(d, "investigation-${d.run_id}-${last_turn(r) ?? ""}", incident.version, moves, r, [event], turns, false))?
+        let (next, _) = sre.incident.current(d.incident_id, d.run_id)?
+        next
+    } catch {
+        sre.incident.Rejected { why } => if why is .Stale { fail Unsaved.Stale } else { fail Unsaved.Uncertain }
+        _ => fail Unsaved.Uncertain
+    }
+}
+
+/// Records the run's outcome once: through its transition, or by ending the run.
+priv fn record_outcome(d: Dispatch, incident: sre.incident.Incident, r: Result, a: Action, request_ids: Vec<str>, mcp_ids: Vec<str>, turns: Vec<sre.incident.Turn>)
+    needs { sql.Db, sre.Background, sre.incident.Flow, std.sys.Clock, std.sys.Random } fails { Unsaved } {
+    try {
+        let now = sre.time.now()
+        // Events written with a transition carry the state it reaches.
+        let reached = match a.name {
+            "verify_mitigation" => if sre.doc.truthy(a.v, "passed") { "resolved" } else { "investigating" }
+            "propose_mitigation" => "mitigating"
+            _ => d.state()
+        }
+        let patch: Option<std.json.Value> = if a.is("propose_hypothesis") && r.remaining < 1 { .Some(hypothesis_patch(incident.state.value, r, a)?) } else { .None }
+        let events: Vec<sre.incident.EventDraft> = [
+            result_event(r, a, now, reached, patch)?,
+            receipt(d, "outcome", Ending { status: "success", reason: "", request_ids: request_ids.clone(), mcp_request_ids: mcp_ids.clone(), result_status: .Some(r.status.clone()) }, now, reached, last_turn(r))?,
+        ]
+        if transition_for(incident.state.value, r, a)? is .Some(moves) {
+            in_transaction(as_command(d, "investigation-${d.id()}", incident.version, moves, r, events, turns, true))?
+            if reached == "resolved" { sre.Background.submit(.Draft { incident_id: d.incident_id.clone() }) }
+            else if a.is("verify_mitigation") { sre.Background.submit(.Reinvestigate { incident_id: d.incident_id.clone() }) }
+            return
+        }
+        // No transition follows this outcome: the run ends and a person decides the next.
+        let run_patch = sre.incident.termination(match a.name { "conclude" => "completed", "propose_hypothesis" => "max_steps", _ => "needs_human" }, now)
+        events.push(ended_event("run_terminated", reached, run_patch, "", request_ids, now)?)
+        complete(d, decision(d, now, "accepted investigation result")?, events, run_patch, turns, if patch is .Some(p) { .Some((incident.version, p.clone())) } else { .None })?
+    } catch {
+        sre.incident.Rejected { why } => if why is .Stale { fail Unsaved.Stale } else { fail Unsaved.Uncertain }
+        _ => fail Unsaved.Uncertain
+    }
+}

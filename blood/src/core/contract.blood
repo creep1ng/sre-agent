@@ -1,0 +1,43 @@
+/// The published API document, with this build's release metadata and only the routes this
+/// process serves.
+namespace sre.contract
+
+/// `source` is the document of a process with every optional route mounted.
+pub fn document(source: str, version: str, revision: str, unmounted: [str]) -> Option<str> {
+    let doc = sre.json.parse(std.bytes.of_str(source))?
+    let info = sre.doc.object_at(doc, "info")
+    if !version.is_empty() { sre.doc.set(mut info, "version", sre.doc.text(version)) }
+    if !revision.is_empty() { sre.doc.set(mut info, "x-sre-agent-build-revision", sre.doc.text(revision)) }
+    sre.doc.set(mut doc, "info", info)
+    let paths = sre.doc.object_at(doc, "paths")
+    let kept = std.json.object()
+    for p in sre.doc.keys(paths) { if !unmounted.any({ u => p.starts_with(u) }) { kept.push(p, sre.doc.get(paths, p) ?? .Null) } }
+    let served = kept.finish()
+    sre.doc.set(mut doc, "paths", served)
+    let components = sre.doc.object_at(doc, "components")
+    sre.doc.set(mut components, "schemas", reachable(sre.doc.object_at(components, "schemas"), std.json.encode(served)))
+    sre.doc.set(mut doc, "components", components)
+    .Some(std.json.encode(doc))
+}
+
+/// The schemas that `text` names, directly or through another schema it names.
+priv fn reachable(schemas: std.json.Value, text: str) -> std.json.Value {
+    let names = sre.doc.keys(schemas)
+    let found: Vec<str> = []
+    let unread: Vec<str> = [text.clone()]
+    while (try unread.pop()).ok() is .Some(source) {
+        for n in names {
+            if found.contains(n) || !source.contains("\"#/components/schemas/$n\"") { continue }
+            found.push(n.clone())
+            unread.push(std.json.encode(sre.doc.object_at(schemas, n)))
+        }
+    }
+    let o = std.json.object()
+    for n in names { if found.contains(n) { o.push(n, sre.doc.object_at(schemas, n)) } }
+    o.finish()
+}
+
+test "a route that is not served leaves with the schemas only it names" {
+    let source = r##"{"info":{},"paths":{"/a":{"r":"#/components/schemas/A"},"/b":{"r":"#/components/schemas/B"}},"components":{"schemas":{"A":{"r":"#/components/schemas/C"},"B":{},"C":{}}}}"##
+    assert document(source, "2.0", "", ["/b"]) == .Some(r##"{"info":{"version":"2.0"},"paths":{"/a":{"r":"#/components/schemas/A"}},"components":{"schemas":{"A":{"r":"#/components/schemas/C"},"C":{}}}}"##)
+}

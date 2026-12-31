@@ -1,0 +1,25 @@
+/// Work that outlives its request: investigations and what follows them.
+namespace sre
+
+pub enum Job {
+    /// Claim and investigate a committed run.
+    Dispatch { incident_id: str, run_id: str }
+    /// Measure what an approval ran, once the delay passes.
+    Verify { incident_id: str, run_id: str }
+    /// Open and draft the postmortem of a resolved incident.
+    Draft { incident_id: str }
+    /// Investigate again after a failed verification.
+    Reinvestigate { incident_id: str }
+}
+
+pub shareable service Background {
+    fn submit(job: Job)
+}
+
+/// Queues jobs for the workers that `main` runs beside the server.
+pub layer Background.Queue(jobs: std.sync.Sink<Job>): Background {
+    fn submit(job: Job) {
+        // A closed queue means the process is stopping: the next startup's sweep ends the run.
+        let _ = jobs.try_send(job.clone())
+    }
+}

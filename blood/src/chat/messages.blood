@@ -1,0 +1,278 @@
+/// What each kind of outbox message says. A message is rendered when it is sent, so it tells the
+/// incident's current state.
+namespace sre.chat
+
+/// A message that cannot be rendered never will be. `kind` is the reason the outbox keeps.
+pub struct Broken { pub kind: str }
+
+pub struct Button { pub text: str, pub data: Option<str> = .None, pub url: Option<str> = .None }
+
+pub struct Rendered { pub text: str, pub keyboard: Vec<Vec<Button>> = [] }
+
+/// Amber is reserved for human decisions: only the decision message carries this marker.
+priv const DECISION_MARKER: str = "🟠"
+priv const RELINK: str = "Para decidir desde aquí, vuelve a vincular este chat a tu usuario."
+priv const CHANGED: str = "El incidente cambió desde este mensaje: te envío la propuesta actualizada."
+
+/// Why an approval sent from the chat was not applied: nothing moved.
+priv fn refusal_reason(code: str) -> Option<str> {
+    match code {
+        "precondition_failed" => .Some("el ejecutor ya no ofrece la operación como se propuso")
+        "operation_not_authorized" => .Some("el agente no tiene permiso para ejecutar esta operación")
+        "executor_unavailable" => .Some("el ejecutor no está configurado o no respondió")
+        "execution_failed" => .Some("el ejecutor respondió con un fallo")
+        _ => .None
+    }
+}
+
+/// Why an investigation ended without a conclusion, for the operator.
+priv fn ended_reason(code: str) -> str {
+    match code {
+        "producer_interrupted" => "la investigación se interrumpió antes de terminar"
+        "harness_not_configured" => "no hay un modelo configurado para investigar"
+        "harness_identity_unavailable" => "la identidad del investigador no está disponible"
+        "mcp_discovery_denied" => "no hay permiso para usar las herramientas de observabilidad"
+        "mcp_discovery_rejected" => "las herramientas de observabilidad rechazaron la conexión"
+        "mcp_discovery_transient" => "las herramientas de observabilidad no respondieron"
+        "investigator_failed" => "el investigador falló"
+        "stale_incident_snapshot" => "el incidente cambió mientras se investigaba"
+        "governed_call_denied" => "se denegó una consulta del investigador"
+        "investigation_mcp_contract_rejected" => "una herramienta respondió fuera de contrato"
+        "investigation_denied" => "se denegó la investigación"
+        "investigation_max_steps" => "se agotaron los pasos sin llegar a una conclusión"
+        "investigation_invalid_output" => "el modelo respondió en un formato no válido"
+        "investigation_no_measured_evidence" => "ninguna evidencia citada tenía datos medidos"
+        "investigation_pre_dispatch_rejected" => "la solicitud al modelo se rechazó antes de enviarla"
+        "investigation_upstream_unavailable" => "el proveedor del modelo no respondió"
+        "investigation_tool_unavailable" => "una herramienta de observabilidad falló o no respondió a tiempo"
+        "tool_timeout" => "una herramienta de observabilidad superó el tiempo límite de la consulta"
+        "result_persistence_uncertain" => "no se pudo confirmar que el resultado se guardó"
+        "run_start_not_authorized" => "la investigación no empezó: quien declaró no tiene permiso para iniciarla"
+        _ => "la investigación no terminó"
+    }
+}
+
+/// The member `key`, which the message cannot do without.
+priv fn need(v: std.json.Value, key: str) -> std.json.Value fails { Broken } {
+    if !v.is_object() { fail Broken { kind: "TypeError" } }
+    sre.json.member(v, key) ?? fail Broken { kind: "KeyError" }
+}
+
+priv fn need_text(v: std.json.Value, key: str) -> str fails { Broken } { sre.json.spelled(need(v, key)?) }
+
+/// The member `key` when it is there and not empty.
+priv fn given(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match sre.json.member(v, key) { .Some(found) if sre.json.truthy(found) => .Some(found), _ => .None }
+}
+
+/// Whether the member `key` is exactly this text.
+priv fn says(v: std.json.Value, key: str, wanted: str) -> bool {
+    if v.get_view(key) is .Some(.Str(s)) { s == wanted } else { false }
+}
+
+priv fn document(text: Option<str>) -> std.json.Value {
+    match text { .Some(s) => sre.json.parse(s) ?? std.json.Value.Null, .None => std.json.Value.Null }
+}
+
+/// The «Ver incidente» button to the console, when its address is set.
+priv fn incident_link(look: Look, incident: str) -> Vec<Vec<Button>> {
+    if look.console.is_empty() { return [] }
+    let url = "${look.console}/incidentes/"
+    std.url.encode_component(mut url, incident)
+    [[Button { text: "Ver incidente", url: .Some(url) }]]
+}
+
+/// Whether a keyboard still offers decision buttons: a link alone decides nothing.
+priv fn asks_decision(keyboard: Vec<Vec<Button>>) -> bool {
+    for row in keyboard { for b in row { if b.data is .Some(_) { return true } } }
+    false
+}
+
+priv fn render(look: Look, kind: str, payload: std.json.Value) -> Rendered needs { sql.Db, std.sys.Fs } fails { Broken, sql.Error } {
+    let text = match kind {
+        "decision_update" => return decision_update(look, payload)?
+        "mitigation_decision" => return mitigation_decision(look, payload)?
+        "daily_digest" => render_digest(payload)?
+        "investigation_ack" => "Investigando ${incident_label(payload)?}\nEjecución ${need_text(payload, "run_id")?}. Te escribo aquí cuando termine."
+        "investigation_conclusion" => conclusion(payload)?
+        // The agent stopped retrying after failed verifications: a person decides now.
+        "reinvestigation_exhausted" => "Necesita a una persona: ${incident_label(payload)?}\nLa verificación falló ${need_text(payload, "failed")?} veces tras mitigaciones aprobadas y el agente ya investigó de nuevo dos veces sin resolverlo, así que dejó de reintentar.\nReintenta la investigación o decide qué hacer desde la consola."
+        "link_confirmed" => "Chat vinculado. Te escribo aquí cuando haga falta tu decisión y te mando un resumen diario de lo demás."
+        "link_rejected" => "Este enlace no es válido, ya se usó o caducó. Pide uno nuevo."
+        "link_private_only" => "Solo se vincula un chat privado con el bot. Abre el enlace ahí."
+        "not_linked" => "Este chat no está vinculado. Ábrelo con un enlace de vinculación."
+        _ => fail Broken { kind: "KeyError" }
+    }
+    Rendered { text }
+}
+
+priv fn incident_state(incident: str) -> std.json.Value needs { sql.Db } fails { sql.Error } {
+    document(sql"SELECT state FROM incident.incidents WHERE incident_id = $incident".scalar_opt<str>()?)
+}
+
+priv fn incident_label(payload: std.json.Value) -> str needs { sql.Db } fails { Broken, sql.Error } {
+    let incident = need_text(payload, "incident_id")?
+    match incident_title(incident_state(incident)?)? { .Some(title) => "$incident: $title", .None => incident }
+}
+
+priv fn conclusion(payload: std.json.Value) -> str needs { sql.Db } fails { Broken, sql.Error } {
+    let label = incident_label(payload)?
+    let run = need_text(payload, "run_id")?
+    let event = need_text(payload, "event_id")?
+    let receipt = document(sql"SELECT payload -> 'dispatch_receipt' FROM incident.run_events WHERE event_id = $event".scalar_opt<str>()?)
+    let outcome = document(sql"SELECT payload -> 'outcome' FROM incident.run_events WHERE run_id = $run AND kind = 'investigation_result' ORDER BY sequence DESC LIMIT 1".scalar_opt<str>()?)
+    if !receipt.is_object() { fail Broken { kind: "AttributeError" } }
+    let header = "Investigación terminada: $label\nEjecución $run."
+    if !says(receipt, "status", "success") || !outcome.is_object() {
+        let code = sre.json.spelled(given(receipt, "reason_code") ?? sre.json.member(receipt, "status") ?? std.json.Value.Null)
+        return "$header\nSin conclusión: ${ended_reason(code)} ($code)."
+    }
+    let detail = match sre.json.spelled(sre.json.member(outcome, "action") ?? std.json.Value.Null) {
+        "propose_hypothesis" => "Hipótesis (${need_text(outcome, "confidence")?}): ${cause_of(need_text(outcome, "statement")?)}"
+        "propose_mitigation" => "Mitigación propuesta: decide en el siguiente mensaje o en la consola."
+        "conclude" => "Conclusión: ${need_text(outcome, "summary")?}"
+        _ => "Necesita una persona: ${sre.json.spelled(sre.json.member(outcome, "reason") ?? .Str(""))}"
+    }
+    "$header\n$detail"
+}
+
+@derive(sql.Row)
+priv struct Change { version: Option<str>, occurred_at: sre.time.Ts }
+
+@derive(sql.Row)
+priv struct Decision { document: str, display_name: Option<str> }
+
+@derive(sql.Row)
+priv struct Checked { transition_id: str, decided_at: sre.time.Ts }
+
+/// The statement of the hypothesis a mitigation rests on, else of the latest one.
+priv fn cause_behind(state: std.json.Value, strategy: std.json.Value) -> Option<std.json.Value> {
+    let based = sre.json.member(strategy, "based_on_hypothesis") ?? std.json.Value.Null
+    let last: Option<std.json.Value> = .None
+    let basis: Option<std.json.Value> = .None
+    if given(state, "hypotheses") is .Some(.List(all)) {
+        for i in 0..all.len() {
+            let h = all.get(i).clone()
+            if !h.is_object() { continue }
+            if (sre.json.member(h, "hypothesis_id") ?? std.json.Value.Null) == based { basis = .Some(h.clone()) }
+            last = .Some(h)
+        }
+    }
+    let chosen = if basis is .Some(_) { basis } else { last }
+    match chosen { .Some(h) => given(h, "statement"), .None => .None }
+}
+
+/// The proposal and its buttons while it waits; who decided, and when, once it is decided.
+priv fn mitigation_decision(look: Look, payload: std.json.Value) -> Rendered needs { sql.Db, std.sys.Fs } fails { Broken, sql.Error } {
+    let incident = need_text(payload, "incident_id")?
+    let state = incident_state(incident)?
+    if !state.is_object() { fail Broken { kind: "AttributeError" } }
+    let strategy = given(state, "mitigation_strategy") ?? std.json.object().finish()
+    let alert = given(state, "alert") ?? std.json.object().finish()
+    let cause = cause_behind(state, strategy)
+    let lines: Vec<str> = ["$DECISION_MARKER Decisión pendiente: $incident"]
+    if incident_title(state)? is .Some(title) { lines.push(title) }
+    lines.push("Servicio: ${sre.json.spelled(sre.json.member(alert, "service") ?? .Str("sin servicio"))}")
+    if cause is .Some(statement) {
+        let .Str(words) = statement else { fail Broken { kind: "TypeError" } }
+        lines.push("Causa: ${cause_of(words)}")
+    }
+    if given(alert, "service") is .Some(service) && given(alert, "observed_at") is .Some(observed) {
+        let name = sre.json.spelled(service)
+        let seen = sre.json.spelled(observed)
+        let change = sql"SELECT version, occurred_at FROM incident.change_events WHERE service = $name AND kind = 'deploy' AND occurred_at <= CAST($seen AS timestamptz) AND occurred_at > CAST($seen AS timestamptz) - interval '24 hours' ORDER BY occurred_at DESC LIMIT 1".query_opt<Change>()?
+        if change is .Some(c) { lines.push("Cambio sospechoso: despliegue ${c.version ?? ""} (${clock(look, c.occurred_at, true)?})") }
+    }
+    lines.push("Propuesta: ${match given(strategy, "description") { .Some(d) => sre.json.spelled(d), .None => "detalle en la consola" }}")
+    let risk = match sre.json.spelled(sre.json.member(strategy, "risk") ?? std.json.Value.Null) { "low" => "bajo", "medium" => "medio", "high" => "alto", _ => "" }
+    if !risk.is_empty() { lines.push("Riesgo: $risk") }
+    if strategy.get_view("operation") is .Some(operation) && operation.is_object() {
+        lines.push("Detalle: el ejecutor aplica ${need_text(operation, "operation")?} en ${need_text(operation, "service")?}")
+    }
+    let link = incident_link(look, incident)
+    if (sre.json.member(strategy, "mitigation_id") ?? std.json.Value.Null) == need(payload, "mitigation_id")? && says(strategy, "approval_status", "pending") {
+        if (sre.json.member(payload, "principal_id") ?? std.json.Value.Null).is_null() {
+            // Linked without a human to decide as, so no decision buttons.
+            lines.push(RELINK.clone())
+            return Rendered { text: std.text.join(lines, "\n"), keyboard: link }
+        }
+        let token = need_text(payload, "token")?
+        let keyboard: Vec<Vec<Button>> = [[
+            Button { text: "Aprobar", data: .Some("a:$token") },
+            Button { text: "Rechazar", data: .Some("r:$token") },
+        ]]
+        for row in link { keyboard.push(row.clone()) }
+        return Rendered { text: std.text.join(lines, "\n"), keyboard }
+    }
+    // The first decision after this proposal is the one on it.
+    let run = need_text(payload, "run_id")?
+    let proposed = need_text(payload, "proposed_at")?
+    let found = sql"SELECT d.document, p.display_name FROM incident.decisions d LEFT JOIN principals p ON p.principal_id = d.document -> 'actor_reference' ->> 'principal_id' WHERE d.run_id = $run AND d.decided_at >= CAST($proposed AS timestamptz) AND d.document ->> 'transition_id' IN ('apply_mitigation', 'reject_mitigation') ORDER BY d.decided_at LIMIT 1".query_opt<Decision>()?
+    // Decided: the amber marker goes, since nothing waits for a human any more.
+    lines[0] = "Decisión tomada: $incident"
+    let .Some(taken) = found else {
+        lines.push("Esta propuesta ya no está pendiente.")
+        return Rendered { text: std.text.join(lines, "\n"), keyboard: link }
+    }
+    let decision = document(.Some(taken.document.clone()))
+    let actor = given(decision, "actor_reference") ?? std.json.object().finish()
+    let actor_id = sre.json.member(actor, "principal_id") ?? std.json.Value.Null
+    let named = taken.display_name ?? ""
+    let who = if named.is_empty() { sre.json.spelled(actor_id) } else { named }
+    let place = if says(decision, "channel", "telegram") { "Telegram" } else { "la consola" }
+    let when = instant(need(decision, "decided_at")?)?
+    let verdict = match sre.json.spelled(sre.json.member(decision, "outcome") ?? std.json.Value.Null) {
+        "approve" => "Aprobada"
+        "reject" => "Rechazada"
+        "request_changes" => "Devuelta"
+        _ => "Decidida"
+    }
+    lines.push("$verdict por $who desde $place, ${clock(look, when, true)?}.")
+    if verdict == "Aprobada" {
+        let mine = actor_id == (sre.json.member(payload, "principal_id") ?? std.json.Value.Null)
+        if verification(look, incident, when, mine)? is .Some(line) { lines.push(line) }
+    }
+    Rendered { text: std.text.join(lines, "\n"), keyboard: link }
+}
+
+/// How the approved mitigation ended: the first stability check after it.
+priv fn verification(look: Look, incident: str, approved_at: sre.time.Ts, mine: bool) -> Option<str>
+    needs { sql.Db, std.sys.Fs } fails { Broken, sql.Error } {
+    let found = sql"SELECT document ->> 'transition_id' AS transition_id, decided_at FROM incident.decisions WHERE incident_id = $incident AND decided_at >= $approved_at AND document ->> 'transition_id' IN ('verification_passed', 'verification_failed') ORDER BY decided_at LIMIT 1".query_opt<Checked>()?
+    let .Some(checked) = found else { return .None }
+    let at = clock(look, checked.decided_at, false)?
+    if checked.transition_id == "verification_failed" {
+        return .Some("La verificación falló a las $at: el incidente vuelve a investigarse.")
+    }
+    let seconds = rounded(checked.decided_at.micros - approved_at.micros, 1_000_000)
+    let later = if seconds < 120 { "$seconds s" } else { "${rounded(seconds, 60)} min" }
+    let which = if mine { "que aprobaste" } else { "aprobada" }
+    let see = if look.console.is_empty() { "ver la consola" } else { "ver incidente" }
+    .Some("Resuelto a las $at · $later tras la mitigación $which · $see.")
+}
+
+/// The decision message as it reads now, to replace the one the chat has; after a tap that decided
+/// nothing, why (`refused`, keeping the buttons) or that a fresh proposal follows (`stale`).
+priv fn decision_update(look: Look, payload: std.json.Value) -> Rendered needs { sql.Db, std.sys.Fs } fails { Broken, sql.Error } {
+    let target_id = message_number(need(payload, "target")?)?
+    let target = document(sql"SELECT payload FROM incident.chat_outbox WHERE message_id = $target_id".scalar_opt<str>()?)
+    let now = mitigation_decision(look, target)?
+    if !asks_decision(now.keyboard) { return now }
+    if given(payload, "stale") is .Some(_) {
+        let lines = lines_of(now.text)
+        lines[0] = "Propuesta desactualizada: ${need_text(target, "incident_id")?}"
+        lines.push(CHANGED.clone())
+        let link = now.keyboard.clone()
+        link.retain { row => !asks_decision([row.clone()]) }
+        return Rendered { text: std.text.join(lines, "\n"), keyboard: link }
+    }
+    if given(payload, "refused") is .Some(refused) {
+        let code = sre.json.spelled(refused)
+        let at = clock(look, instant(need(payload, "at")?)?, false)?
+        let why = refusal_reason(code) ?? "no se pudo aplicar"
+        return Rendered { text: "${now.text}\nTu aprobación no se aplicó a las $at: $why ($code).", keyboard: now.keyboard.clone() }
+    }
+    now
+}
+
+priv fn message_number(v: std.json.Value) -> i64 fails { Broken } { v.as_i64() ?? fail Broken { kind: "TypeError" } }

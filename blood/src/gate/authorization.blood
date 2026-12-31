@@ -1,0 +1,55 @@
+/// Single policy authority for direct principal-action-resource grants.
+namespace sre.gate
+
+/// What a request asks to do: an action on one resource.
+pub struct Scope {
+    pub action: str
+    pub resource_type: str
+    pub resource_id: str
+    /// The resource is a fact of this process (the pinned workflow), not a row to look up.
+    pub pinned: bool = false
+}
+
+pub fn scope(action: str, resource_type: str, resource_id: str) -> Scope {
+    Scope { action: action.clone(), resource_type: resource_type.clone(), resource_id: resource_id.clone() }
+}
+
+/// The audit-only cause of a denial; a caller never sees it.
+@derive(Copy, Eq, Show)
+pub enum Denial { PrincipalInactive, ResourceMissing, ResourceInactive, GrantNotApplicable }
+
+pub fn Denial.name(d: Denial) -> str {
+    match d {
+        .PrincipalInactive => "principal_inactive"
+        .ResourceMissing => "resource_missing"
+        .ResourceInactive => "resource_inactive"
+        .GrantNotApplicable => "grant_not_applicable"
+    }
+}
+
+pub enum Decision { Allow(str), Deny(Denial) }
+
+pub fn Decision.allowed(d: Decision) -> bool { d is .Allow(_) }
+
+/// Evaluates one scope: active principal, existing active resource, exact active grant.
+pub fn evaluate(principal: Principal, s: Scope) -> Decision needs { sql.Db } fails { sql.Error } {
+    if principal.status != "active" { return .Deny(.PrincipalInactive) }
+    if !s.pinned {
+        let .Some(status) = resource_status(s.resource_type, s.resource_id)? else { return .Deny(.ResourceMissing) }
+        if status != "active" { return .Deny(.ResourceInactive) }
+    }
+    let grant = sql"SELECT grant_id FROM grants WHERE principal_id = ${principal.principal_id} AND action = ${s.action} AND resource_type = ${s.resource_type} AND resource_id = ${s.resource_id} AND effect = 'allow' AND status = 'active'".scalar_opt<str>()?
+    match move grant {
+        .Some(id) => .Allow(id)
+        .None => .Deny(.GrantNotApplicable)
+    }
+}
+
+/// The owner's status for a resource: MCP state comes from its owner rows, not the catalog copy.
+pub fn resource_status(resource_type: str, resource_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    match resource_type {
+        "mcp_server" => sql"SELECT status FROM mcp_servers WHERE server_id = $resource_id".scalar_opt<str>()?
+        "mcp_tool" => sql"SELECT status FROM mcp_tools WHERE tool_id = $resource_id".scalar_opt<str>()?
+        _ => sql"SELECT status FROM resources WHERE resource_type = $resource_type AND resource_id = $resource_id".scalar_opt<str>()?
+    }
+}

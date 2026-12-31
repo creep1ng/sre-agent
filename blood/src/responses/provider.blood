@@ -1,0 +1,245 @@
+/// The OpenRouter Responses adapter. It accepts an answer only with closed evidence that the
+/// pinned provider and model gave it.
+namespace sre.responses
+
+pub struct Ask { pub input: str, pub model: str, pub provider: str, pub max_output_tokens: Option<i64> = .None }
+
+/// The model and provider the answer is credited to, once evidence proved them.
+pub struct Credit { pub model: str, pub provider: str }
+
+pub struct Answer { pub text: str, pub consumption: Consumption, pub credit: Credit }
+
+@derive(Copy, Eq, Show)
+pub enum FailureKind { TimedOut, Unavailable, EvidenceInvalid, InvalidResponse }
+
+pub struct ProviderFailure {
+    pub kind: FailureKind
+    pub consumption: Consumption
+    pub retry_after: Option<i64> = .None
+    pub credit: Option<Credit> = .None
+    pub http_status: Option<u16> = .None
+}
+
+@inline
+priv fn word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' }
+
+/// `^[A-Za-z0-9._-]+/[A-Za-z0-9._:-]+$`
+pub fn is_model(s: str) -> bool {
+    let slash = s.find("/") catch { _ => return false }
+    slash > 0 && slash + 1 < s.len()
+        && sre.vocabulary.all(s[0..slash], { c => word(c) || c == '.' })
+        && sre.vocabulary.all(s[slash + 1..], { c => word(c) || c == '.' || c == ':' })
+}
+
+/// `^[a-z][a-z0-9._-]{0,63}$`
+pub fn is_provider(s: str) -> bool {
+    s.len() >= 1 && s.len() <= 64 && s.byte(0) >= 'a' && s.byte(0) <= 'z'
+        && sre.vocabulary.all(s, { c => (word(c) || c == '.') && !(c >= 'A' && c <= 'Z') })
+}
+
+/// `^[a-z][a-z0-9-]{1,62}[a-z0-9]$`
+pub fn is_alias(s: str) -> bool {
+    s.len() >= 3 && s.len() <= 64 && s.byte(0) >= 'a' && s.byte(0) <= 'z' && s.byte(s.len() - 1) != '-'
+        && sre.vocabulary.all(s, { c => word(c) && c != '_' && !(c >= 'A' && c <= 'Z') })
+}
+
+/// `gen-` and 8 to 128 of `[A-Za-z0-9_-]`
+priv fn is_generation_id(v: Option<std.json.Value>) -> bool {
+    if v is .Some(.Str(s)) { s.starts_with("gen-") && s.len() >= 12 && s.len() <= 132 && sre.vocabulary.all(s, { c => word(c) }) } else { false }
+}
+
+/// The base URL without its final slash.
+pub fn base_url() -> str needs { sre.Runtime } {
+    let url = sre.Runtime.setting("OPENROUTER_BASE_URL") ?? "https://openrouter.ai"
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    url
+}
+
+/// How long one phase of a provider call may take, or `None` for a setting out of its bounds.
+pub fn timeout_ms(setting: Option<str>) -> Option<u64> {
+    let seconds = std.num.parse_f64((setting ?? "30").trim()) catch { _ => return .None }
+    if !(seconds > 0.0 && seconds <= 120.0) { return .None }
+    .Some(std.num.max((seconds * 1000.0).to_u64(), 1))
+}
+
+priv fn phase_ms() -> u64 needs { sre.Runtime } { timeout_ms(sre.Runtime.setting("OPENROUTER_TIMEOUT_SECONDS")) ?? 30_000 }
+
+/// `GET path` with `key`, as JSON; `None` when it cannot be read.
+pub fn read_models(path: str, key: str) -> Option<std.json.Value> needs { http.Client, sre.Runtime } {
+    let req = http.ClientRequest.get("${base_url()}$path").with_header("Authorization", "Bearer $key") catch { _ => return .None }
+    let answer = send(move req, phase_ms(), 0) catch { _ => return .None }
+    if !answer.is_ok() { return .None }
+    loose_json(answer.bytes(), "null")
+}
+
+priv fn request_body(ask: Ask) -> str {
+    let order: Vec<str> = [ask.provider.clone()]
+    let routing = std.json.object()
+    routing.push("order", sre.json.tree(order))
+    routing.push("allow_fallbacks", .Bool(false))
+    routing.push("data_collection", .Str("deny"))
+    let o = std.json.object()
+    o.push("input", .Str(ask.input.clone()))
+    o.push("model", .Str(ask.model.clone()))
+    o.push("provider", routing.finish())
+    o.push("store", .Bool(false))
+    o.push("stream", .Bool(false))
+    if ask.max_output_tokens is .Some(cap) { o.push("max_output_tokens", std.json.Value.from_i64(cap)) }
+    std.json.encode(o.finish())
+}
+
+/// One call to the provider. `total_ms` bounds all of it, 0 for only the phase timeout.
+pub fn ask_provider(ask: Ask, total_ms: u64) -> Answer needs { http.Client, sre.Runtime } fails { ProviderFailure } {
+    let nothing = no_consumption("unavailable")
+    let key = sre.Runtime.setting("OPENROUTER_API_KEY") ?? ""
+    let req = http.ClientRequest.post("${base_url()}/api/v1/responses")
+        .with_json_body(request_body(ask))
+        .with_header("Authorization", "Bearer $key") catch { _ => fail ProviderFailure { kind: .Unavailable, consumption: nothing } }
+    let req = req.with_header("X-OpenRouter-Metadata", "enabled") catch { _ => fail ProviderFailure { kind: .Unavailable, consumption: nothing } }
+    let answer = send(move req, phase_ms(), total_ms) catch {
+        Unreachable.TimedOut => fail ProviderFailure { kind: .TimedOut, consumption: nothing }
+        Unreachable.Unavailable => fail ProviderFailure { kind: .Unavailable, consumption: nothing }
+    }
+    // An empty list stands for a constant that is not JSON: no member accepts one as its value.
+    let read = loose_json(answer.bytes(), "[]")
+    if !answer.is_ok() { fail refused_by_provider(answer, read) }
+    let body = match read {
+        .Some(v) if v is .Object { .. } => v
+        _ => fail ProviderFailure { kind: .InvalidResponse, consumption: nothing }
+    }
+    let used = failed_consumption(.Some(body.clone()))
+    if !is_generation_id(sre.json.member(body, "id")) || !is_text(sre.json.member(body, "model"), ask.model)
+        || given(body, "error") || given(body, "incomplete_details") {
+        fail ProviderFailure { kind: .InvalidResponse, consumption: used }
+    }
+    let unproven = ProviderFailure { kind: .EvidenceInvalid, consumption: used.clone() }
+    let selected = selected_model(sre.json.member(body, "openrouter_metadata"), ask) ?? fail unproven
+    if selected != ask.model && !catalog_confirms(selected, ask) { fail unproven }
+    let credit = Credit { model: selected, provider: ask.provider.clone() }
+    match output_text(body) {
+        .Some(text) if sre.json.sized(text, 1, 65_536) => Answer { text: text.clone(), consumption: consumption_of(body), credit }
+        _ => fail ProviderFailure { kind: .InvalidResponse, consumption: used, credit: .Some(credit) }
+    }
+}
+
+/// Whether a member is there and not `null`.
+priv fn given(body: std.json.Value, name: str) -> bool { !(sre.json.member(body, name) is .None | .Some(.Null)) }
+
+priv fn refused_by_provider(answer: http.ClientResponse, body: Option<std.json.Value>) -> ProviderFailure {
+    let status = answer.status
+    // A 404 with an error envelope says that no endpoint was eligible: routing, not bad output.
+    let unrouted = status == 404 && body is .Some(v) && is_object(sre.json.member(v, "error"))
+    let kind: FailureKind = match status {
+        408 | 504 => .TimedOut
+        429 | 500 | 502 | 503 | 529 => .Unavailable
+        _ => if unrouted { .Unavailable } else { .InvalidResponse }
+    }
+    ProviderFailure {
+        kind,
+        consumption: failed_consumption(body),
+        retry_after: if kind is .InvalidResponse { .None } else { retry_after(answer.headers.get_all("Retry-After")) },
+        http_status: .Some(status),
+    }
+}
+
+/// Whole seconds from 1 to 999999; a date, or a repeated header, is not passed on.
+priv fn retry_after(values: Vec<str>) -> Option<i64> {
+    if values.len() != 1 { return .None }
+    let text = values[0].trim()
+    if text.is_empty() || !digits_only(text) { return .None }
+    let seconds = std.num.parse_i64(text) catch { _ => return .None }
+    if seconds >= 1 && seconds <= 999_999 { .Some(seconds) } else { .None }
+}
+
+/// The model the pinned provider answered with, when the routing metadata proves it.
+///
+/// The router may retry inside the pinned provider, across that provider's endpoints. Every
+/// attempt and every selected endpoint must then name it and one model, and only the last attempt
+/// may have succeeded; another provider anywhere is a fallback nobody asked for.
+priv fn selected_model(metadata: Option<std.json.Value>, ask: Ask) -> Option<str> {
+    let .Some(m) = metadata else { return .None }
+    let selected: Vec<std.json.Value> = []
+    if sre.json.member(m, "endpoints") is .Some(endpoints) && sre.json.member(endpoints, "available") is .Some(.List(items)) {
+        for i in 0..items.len() {
+            if sre.json.member(items.get(i), "selected") is .Some(.Bool(true)) { selected.push(items.get(i).clone()) }
+        }
+    }
+    let .Some(evidence) = selected.get_cloned(0) else { return .None }
+    let .Some(.Str(model)) = sre.json.member(evidence, "model") else { return .None }
+    for one in selected { if !names(one, ask, model) { return .None } }
+    let count: u64 = 1
+    match sre.json.member(m, "attempts") {
+        .None | .Some(.Null) => if selected.len() != 1 { return .None }
+        .Some(.List(attempts)) => {
+            count = attempts.len()
+            if count == 0 { return .None }
+            for i in 0..count {
+                let succeeded = is_number(sre.json.member(attempts.get(i), "status"), 200)
+                if !names(attempts.get(i), ask, model) || succeeded != (i == count - 1) { return .None }
+            }
+        }
+        _ => return .None
+    }
+    let direct = is_text(sre.json.member(m, "requested"), ask.model) && is_text(sre.json.member(m, "strategy"), "direct")
+    if !direct || !is_number(sre.json.member(m, "attempt"), count.to_i64()) || !is_model(model) { return .None }
+    .Some(model.clone())
+}
+
+/// Whether a piece of evidence names the pinned provider and `model`.
+priv fn names(evidence: std.json.Value, ask: Ask, model: str) -> bool {
+    let provider = if sre.json.member(evidence, "provider") is .Some(.Str(p)) { std.text.eq_fold(p, ask.provider) } else { false }
+    provider && is_text(sre.json.member(evidence, "model"), model)
+}
+
+/// Whether the model's public catalog pairs `selected` with the pinned provider exactly once: an
+/// alias may resolve to a dated model, and only the catalog tells that from a fallback.
+priv fn catalog_confirms(selected: str, ask: Ask) -> bool needs { http.Client, sre.Runtime } {
+    let key = sre.Runtime.setting("OPENROUTER_API_KEY") ?? ""
+    let .Some(body) = read_models("/api/v1/models/${ask.model}/endpoints", key) else { return false }
+    let .Some(data) = sre.json.member(body, "data") else { return false }
+    if !is_text(sre.json.member(data, "id"), ask.model) { return false }
+    let .Some(.List(endpoints)) = sre.json.member(data, "endpoints") else { return false }
+    let found: u64 = 0
+    for i in 0..endpoints.len() {
+        let e = endpoints.get(i).clone()
+        if sre.json.member(e, "provider_name") is .Some(.Str(name)) && sre.json.member(e, "tag") is .Some(.Str(tag)) {
+            if is_text(sre.json.member(e, "model_id"), ask.model) && std.text.eq_fold(name, ask.provider)
+                && (tag == ask.provider || tag.starts_with("${ask.provider}/"))
+                && is_text(sre.json.member(e, "name"), "$name | $selected") { found += 1 }
+        }
+    }
+    found == 1
+}
+
+/// The text of every completed assistant message, one line each; `None` when there is none.
+priv fn output_text(body: std.json.Value) -> Option<str> {
+    if !is_text(sre.json.member(body, "status"), "completed") { return .None }
+    let .Some(.List(output)) = sre.json.member(body, "output") else { return .None }
+    let parts: Vec<str> = []
+    for i in 0..output.len() {
+        let item = output.get(i).clone()
+        if !is_text(sre.json.member(item, "type"), "message") || !is_text(sre.json.member(item, "role"), "assistant")
+            || !is_text(sre.json.member(item, "status"), "completed") { continue }
+        let .Some(.List(content)) = sre.json.member(item, "content") else { continue }
+        for j in 0..content.len() {
+            if !is_text(sre.json.member(content.get(j), "type"), "output_text") { continue }
+            if sre.json.member(content.get(j), "text") is .Some(.Str(text)) { parts.push(text.clone()) }
+        }
+    }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, "\n")) }
+}
+
+priv const PINNED: Ask = Ask { input: "x", model: "a/m", provider: "acme" }
+
+priv fn judged(json: str) -> Option<str> { selected_model(sre.json.parse(json), PINNED) }
+
+test "routing evidence names the pinned provider alone" {
+    let one = r#""endpoints":{"available":[{"provider":"Acme","model":"a/m-1","selected":true}]}"#
+    let head = r#""requested":"a/m","strategy":"direct""#
+    assert judged("{$head,\"attempt\":1,$one}") == .Some("a/m-1")
+    assert judged("{$head,\"attempt\":2,$one,\"attempts\":[{\"provider\":\"acme\",\"model\":\"a/m-1\",\"status\":503},{\"provider\":\"acme\",\"model\":\"a/m-1\",\"status\":200}]}") == .Some("a/m-1")
+    assert judged("{$head,\"attempt\":2,$one,\"attempts\":[{\"provider\":\"other\",\"model\":\"a/m-1\",\"status\":503},{\"provider\":\"acme\",\"model\":\"a/m-1\",\"status\":200}]}") is .None
+    assert judged("{$head,\"attempt\":2,$one}") is .None
+    assert judged("{$head,\"attempt\":1,$one,\"attempts\":[]}") is .None
+    assert judged("{$head,\"attempt\":1}") is .None
+}

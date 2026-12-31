@@ -1,0 +1,237 @@
+/// Skills: published, versioned instructions an agent may load once a version is active.
+namespace sre.control
+
+pub const SKILLS_PUBLISH: Operation = Operation { name: "catalog.create", action: "admin.write", resource_id: "catalog", reason: .Some("grant_matched") }
+pub const SKILLS_READ: Operation = Operation { name: "catalog.read", action: "admin.read", resource_id: "catalog", reason: .Some("grant_matched") }
+/// Reading a skill's lifecycle status asks for the write grant, as its publication does.
+pub const SKILLS_STATUS_READ: Operation = Operation { name: "catalog.read", action: "admin.write", resource_id: "catalog", reason: .Some("grant_matched") }
+pub const SKILLS_STATUS: Operation = Operation { name: "catalog.status.replace", action: "admin.write", resource_id: "catalog", reason: .Some("grant_matched") }
+
+priv const MAX_PUBLICATION: u64 = 32_768
+priv const MAX_INSTRUCTIONS: u64 = 16_384
+
+@derive(std.Json)
+pub struct SkillDependency { pub skill_id: str, pub version: str }
+
+@derive(std.Json)
+pub struct SkillManifest {
+    pub display_name: str
+    pub description: str
+    pub instructions: str
+    pub dependencies: Vec<SkillDependency>
+}
+
+@derive(std.Json)
+priv struct SkillBody { skill_id: str, version: str, owner_id: str, manifest: SkillManifest }
+
+@derive(std.Json)
+pub struct SkillVersion {
+    pub skill_id: str
+    pub version: str
+    pub owner_id: str
+    pub resource_id: str
+    pub manifest: SkillManifest
+    pub content_sha256: str
+    pub created_at: sre.time.Ts
+}
+
+@derive(sql.Row)
+priv struct SkillRow {
+    skill_id: str
+    version: str
+    owner_id: str
+    resource_id: str
+    manifest: str
+    content_sha256: str
+    created_at: sre.time.Ts
+}
+
+@derive(std.Json)
+priv struct SkillStatus { resource_type: str, resource_id: str, status: str, updated_at: sre.time.Ts }
+
+pub fn find_skill(skill_id: str, version: str) -> Option<SkillVersion> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT skill_id, version, owner_id, resource_id, manifest, content_sha256, created_at FROM skill_versions WHERE skill_id = $skill_id AND version = $version".query_opt<SkillRow>()?
+    let .Some(r) = found else { return .None }
+    .Some(SkillVersion {
+        skill_id: r.skill_id.clone(),
+        version: r.version.clone(),
+        owner_id: r.owner_id.clone(),
+        resource_id: r.resource_id.clone(),
+        manifest: std.json.decode<SkillManifest>(r.manifest) catch { _ => fail sql.Error.Decode },
+        content_sha256: r.content_sha256.clone(),
+        created_at: r.created_at,
+    })
+}
+
+priv fn manifest_body(raw: std.json.Value) -> SkillManifest fails { sre.json.Invalid } {
+    sre.json.closed(raw, ["display_name", "description", "instructions", "dependencies"])?
+    let .Some(.List(items)) = sre.json.member(raw, "dependencies") else { fail sre.json.Invalid {} }
+    let dependencies: Vec<SkillDependency> = []
+    for i in 0..items.len() {
+        let one = items.get(i)
+        sre.json.closed(one, ["skill_id", "version"])?
+        let d = SkillDependency { skill_id: sre.json.text(one, "skill_id")?, version: sre.json.text(one, "version")? }
+        must(is_skill_id(d.skill_id) && is_version(d.version))?
+        dependencies.push(d)
+    }
+    let m = SkillManifest {
+        display_name: sre.json.text(raw, "display_name")?,
+        description: sre.json.text(raw, "description")?,
+        instructions: sre.json.text(raw, "instructions")?,
+        dependencies,
+    }
+    must(sre.json.sized(m.display_name, 1, 200) && sre.json.sized(m.description, 1, 500) && m.dependencies.len() <= 16)?
+    must(m.instructions.len() >= 1 && m.instructions.len() <= MAX_INSTRUCTIONS)?
+    m
+}
+
+/// The body, and the canonical text its digest and its size are taken from.
+priv fn skill_body(raw: std.json.Value) -> (SkillBody, str) fails { sre.json.Invalid } {
+    sre.json.closed(raw, ["skill_id", "version", "owner_id", "manifest"])?
+    let b = SkillBody {
+        skill_id: sre.json.text(raw, "skill_id")?,
+        version: sre.json.text(raw, "version")?,
+        owner_id: sre.json.text(raw, "owner_id")?,
+        manifest: manifest_body(sre.json.member(raw, "manifest") ?? fail sre.json.Invalid {})?,
+    }
+    must(is_skill_id(b.skill_id) && is_version(b.version) && sre.vocabulary.is_identifier(b.owner_id))?
+    let text = sre.json.canonical(sre.json.tree(b))
+    must(text.len() <= MAX_PUBLICATION)?
+    (b, text)
+}
+
+/// The path's skill id and version.
+pub fn skill_path(req: http.Request) -> Option<(str, str)> {
+    let skill_id = sre.wire.param(req, 0)
+    let version = sre.wire.param(req, 1)
+    if is_skill_id(skill_id) && is_version(version) { .Some((skill_id, version)) } else { .None }
+}
+
+pub fn publish_skill(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sql.Error } {
+    let key = idempotency_key(req)?
+    let raw = body(req)?
+    let (b, text) = skill_body(raw) catch { _ => fail invalid() }
+    let a = admit(mut c, req, SKILLS_PUBLISH)?
+    let digest = sre.json.sha256_text(text)
+    let bound = sre.gate.binding(a, "POST", "/v1/skills/versions", key, digest, "${b.skill_id}@${b.version}")
+    let payload: std.json.Value = try {
+        sql.tx { mut tx => provide { sql.InTx(tx.id()) } { publish_once(mut c, bound, b, digest)? } }?
+    } catch {
+        sre.gate.KeyConflict {} => fail idempotency_conflict()
+        sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail status_conflict()
+        e => fail e
+    }
+    http.Response.json(201, payload)
+}
+
+/// The published version, or the one a replay published; either answer is audited here.
+priv fn publish_once(mut c: sre.gate.Call, bound: sre.gate.Binding, b: SkillBody, digest: str) -> std.json.Value
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sre.gate.KeyConflict, sql.Error } {
+    if bound.claim()? is .Some(replay) {
+        record(mut c, SKILLS_PUBLISH, 201)?
+        return replay.payload.clone()
+    }
+    let payload = sre.json.tree(publish_version(b, digest)?)
+    bound.remember(payload)?
+    record(mut c, SKILLS_PUBLISH, 201)?
+    payload
+}
+
+/// Stores an immutable version and its catalog entry. The same content published again is the
+/// version already stored; other content, or an entry past publication, conflicts.
+priv fn publish_version(b: SkillBody, digest: str) -> SkillVersion
+    needs { sql.Db, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    if find_skill(b.skill_id, b.version)? is .Some(kept) {
+        if kept.owner_id != b.owner_id || kept.content_sha256 != digest { fail status_conflict() }
+        return kept.clone()
+    }
+    let now = sre.time.now()
+    let id = "${b.skill_id}@${b.version}"
+    let none: Vec<str> = []
+    if find_entry("skill", id)? is .Some(entry) {
+        if (entry.owner_id ?? "") != b.owner_id || !(entry.status == "draft" || entry.status == "published") { fail status_conflict() }
+        let _ = sql"UPDATE resources SET source = 'skill', source_ref = $id, status = 'published', display_name = ${b.manifest.display_name}, visibility = 'private', description = ${b.manifest.description}, tags = '[]', updated_at = $now WHERE resource_type = 'skill' AND resource_id = $id".exec()?
+    } else {
+        insert_entry(CatalogEntry {
+            resource_type: "skill",
+            resource_id: id.clone(),
+            owner_id: b.owner_id.clone(),
+            status: "published",
+            source: "skill",
+            source_ref: id.clone(),
+            discoverability: Discoverability { display_name: b.manifest.display_name.clone(), visibility: "private", description: b.manifest.description.clone(), tags: none },
+        }, now)?
+    }
+    let manifest = std.json.encode(b.manifest)
+    let _ = sql"INSERT INTO skill_versions (skill_id, version, resource_type, resource_id, owner_id, manifest, content_sha256, created_at) VALUES (${b.skill_id}, ${b.version}, 'skill', $id, ${b.owner_id}, $manifest, $digest, $now)".exec()?
+    SkillVersion {
+        skill_id: b.skill_id.clone(),
+        version: b.version.clone(),
+        owner_id: b.owner_id.clone(),
+        resource_id: id,
+        manifest: b.manifest.clone(),
+        content_sha256: digest.clone(),
+        created_at: now,
+    }
+}
+
+/// A published version whose catalog entry can be read and is not inactive.
+pub fn get_skill(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let (skill_id, version) = skill_path(req) ?? fail invalid()
+    let _ = admit(mut c, req, SKILLS_READ)?
+    let published = find_skill(skill_id, version)? ?? fail not_found()
+    let row = find_entry("skill", published.resource_id)? ?? fail not_found()
+    let entry = catalog_entry(row) catch { _ => fail not_found() }
+    if entry.status == "inactive" { fail not_found() }
+    http.Response.json(200, published)
+}
+
+/// The version's catalog entry as its lifecycle status. An entry outside the catalog's contract
+/// is a storage failure here, not a missing one.
+priv fn skill_status(skill_id: str, version: str) -> Option<SkillStatus> needs { sql.Db } fails { sql.Error } {
+    if find_skill(skill_id, version)? is .None { return .None }
+    let .Some(row) = find_entry("skill", "$skill_id@$version")? else { return .None }
+    let entry = catalog_entry(row) catch { _ => fail sql.Error.Decode }
+    .Some(SkillStatus { resource_type: "skill", resource_id: entry.resource_id, status: entry.status, updated_at: row.updated_at })
+}
+
+/// The lifecycle status of a version that is active or inactive; others read as missing.
+pub fn get_skill_status(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let (skill_id, version) = skill_path(req) ?? fail invalid()
+    let _ = admit(mut c, req, SKILLS_STATUS_READ)?
+    let found = skill_status(skill_id, version)? ?? fail not_found()
+    if found.status != "active" && found.status != "inactive" { fail not_found() }
+    http.Response.json(200, found)
+}
+
+/// (De)activates. The answer, found or not, is audited in the same transaction.
+pub fn replace_skill_status(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sql.Error } {
+    let (skill_id, version) = skill_path(req) ?? fail invalid()
+    let (status, expected) = status_change(req)?
+    let _ = admit(mut c, req, SKILLS_STATUS)?
+    let changed: Option<SkillStatus> = sql.tx { mut tx =>
+        provide { sql.InTx(tx.id()) } { switch_skill(mut c, skill_id, version, status, expected)? }
+    }?
+    http.Response.json(200, changed ?? fail not_found())
+}
+
+priv fn switch_skill(mut c: sre.gate.Call, skill_id: str, version: str, status: str, expected: sre.time.Ts) -> Option<SkillStatus>
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sql.Error } {
+    // Asking for the status it already has changes nothing, not even `updated_at`.
+    let changed = if find_skill(skill_id, version)? is .Some(_) {
+        sql"UPDATE resources SET status = $status, updated_at = ${sre.time.now()} WHERE resource_type = 'skill' AND resource_id = ${"$skill_id@$version"} AND updated_at = $expected AND status <> $status".exec()?
+    } else { 0 }
+    let found = skill_status(skill_id, version)?
+    match found {
+        .Some(now) => {
+            if changed == 0 && now.updated_at != expected { fail status_conflict() }
+            record(mut c, SKILLS_STATUS, 200)?
+        }
+        .None => record(mut c, SKILLS_STATUS, 404, .Some("resource_not_found"))?
+    }
+    found
+}

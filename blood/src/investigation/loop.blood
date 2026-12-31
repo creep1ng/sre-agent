@@ -1,0 +1,313 @@
+/// The bounded investigation: one model call per step, tools through the gateway, and a
+/// validated result. It writes no incident state.
+namespace sre.investigation
+
+pub struct Evidence {
+    pub id: str
+    pub source: str
+    pub tool: Option<str> = .None
+    pub datasource_uid: Option<str> = .None
+    pub query: Option<str> = .None
+    pub time_window: Option<str> = .None
+    pub summary: str
+    pub collected_at: sre.time.Ts
+    pub request_id: Option<str> = .None
+    pub empty: bool = false
+    pub verdict: Option<str> = .None
+    pub finding: Option<str> = .None
+}
+
+/// The evidence as the incident keeps it.
+pub fn Evidence.document(e: Evidence, with_time: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("evidence_id", sre.doc.text(e.id))
+    o.push("source", sre.doc.text(e.source))
+    o.push("tool", sre.doc.opt(e.tool))
+    o.push("datasource_uid", sre.doc.opt(e.datasource_uid))
+    o.push("query", sre.doc.opt(e.query))
+    o.push("time_window", sre.doc.opt(e.time_window))
+    o.push("summary", sre.doc.text(e.summary))
+    if with_time { o.push("collected_at", sre.doc.text(e.collected_at.iso())) }
+    o.push("request_id", sre.doc.opt(e.request_id))
+    o.push("empty", sre.doc.flag(e.empty))
+    o.push("verdict", sre.doc.opt(e.verdict))
+    o.push("finding", sre.doc.opt(e.finding))
+    o.finish()
+}
+
+/// Sources that say how things should be or how they were, never what is happening now.
+priv fn is_unmeasured(source: str) -> bool { source == "bok" || source == "incident_memory" }
+
+/// What a run investigates. A verification carries the mitigation it measures.
+pub struct Request {
+    pub incident_id: str
+    pub run_id: str
+    /// The declared projection of the incident state.
+    pub context: std.json.Value
+    pub tools: Vec<Tool>
+    pub collections: Vec<str> = []
+    pub offer: Option<sre.execution.Offer> = .None
+    /// The executor could not be read: a mitigation then goes to a person.
+    pub offer_unreadable: bool = false
+    pub mitigation: Option<std.json.Value> = .None
+    pub failed: Vec<std.json.Value> = []
+    pub language: str
+    pub recalled: Vec<Evidence> = []
+}
+
+pub struct Limits { pub max_steps: u64 = 6, pub steps_after_refusal: u64 = 4, pub model_ms: u64, pub tool_ms: u64 }
+
+/// One model call as the run keeps it.
+pub struct Step {
+    pub turn_id: str
+    pub input: str
+    pub output: Option<str>
+    pub tool: Option<std.json.Value> = .None
+    pub request_id: str
+    pub at: sre.time.Ts
+}
+
+pub struct Result {
+    /// `completed`, `needs_human`, `denied`, `max_steps`, `invalid_output`,
+    /// `pre_dispatch_rejected` or `upstream_unavailable`.
+    pub status: str
+    pub outcome: Option<Action> = .None
+    pub detail: str = ""
+    pub evidence: Vec<Evidence> = []
+    pub steps: Vec<Step> = []
+    pub request_ids: Vec<str> = []
+    pub mcp_request_ids: Vec<str> = []
+    pub remaining: u64 = 0
+    pub diagnostic: Option<std.json.Value> = .None
+}
+
+priv const MAX_TEXT: u64 = 65_536
+pub const UNMEASURED: str = "no cited evidence is measured data"
+pub const BOK_UNAVAILABLE: str = "the knowledge base is unavailable"
+
+priv fn es(language: str, spanish: str, english: str) -> str { if language == "en" { english.clone() } else { spanish.clone() } }
+
+priv fn human(reason: str) -> Action { Action { name: "request_human", v: sre.doc.object([("action", sre.doc.text("request_human")), ("reason", sre.doc.text(reason))]) } }
+
+priv fn diagnostic(stage: str, kind: Kind, status: u16, request_id: Option<str>) -> std.json.Value {
+    sre.doc.object([
+        ("stage", sre.doc.text(stage)), ("kind", sre.doc.text(kind.name())), ("http_status", if status == 0 { .Null } else { sre.doc.int(status.to_i64()) }), ("request_id", sre.doc.opt(request_id)),
+    ])
+}
+
+/// Everything a run gathers while it steps.
+struct Progress { evidence: Vec<Evidence>, steps: Vec<Step>, ids: Vec<str>, mcp_ids: Vec<str>, budget: u64 }
+
+priv fn Progress.end(p: Progress, status: str, outcome: Option<Action> = .None, detail: str = "", failure: Option<std.json.Value> = .None) -> Result {
+    let left: u64 = if p.budget > p.steps.len() { p.budget - p.steps.len() } else { 0 }
+    Result {
+        status: status.clone(), outcome: outcome.clone(), detail: sre.incident.cut(detail, 500), evidence: p.evidence.clone(), steps: p.steps.clone(),
+        request_ids: p.ids.clone(), mcp_request_ids: p.mcp_ids.clone(), remaining: left, diagnostic: failure.clone(),
+    }
+}
+
+priv fn Progress.invoked(mut p: Progress, move step: Step, tool: str, arguments: std.json.Value, result: str) {
+    step.tool = .Some(sre.doc.object([("tool", sre.doc.text(tool)), ("arguments", arguments.clone()), ("result_summary", sre.doc.text(result))]))
+    p.steps.push(step)
+}
+
+/// Why a mitigation names no operation its service can run, or `None` when it does.
+pub fn operation_problem(o: Option<sre.execution.Offer>, service: str, proposed: std.json.Value) -> Option<str> {
+    let named = sre.doc.is_object(proposed)
+    let .Some(offer) = o else { return if named { .Some("no deploy-executor operation is enrolled for this service: leave operation out") } else { .None } }
+    let offered = offer.operations.map({ e => sre.doc.str_at(e, "operation") ?? "" })
+    offered.sort()
+    let names = std.text.join(offered, ", ")
+    if !named { return .Some("$service is enrolled: name one of its operations ($names) in operation") }
+    offer.problem(sre.execution.Operation { service: sre.doc.str_at(proposed, "service") ?? "", operation: sre.doc.str_at(proposed, "operation") ?? "", parameters: sre.doc.object_at(proposed, "parameters") }, service)
+}
+
+/// The rules an action must meet in this run beyond its own shape.
+priv fn admissible(a: Action, r: Request, p: Progress) fails { BadOutput } {
+    let verifying = r.mitigation is .Some(_)
+    if a.is("search_bok") && r.collections.is_empty() { fail BadOutput { why: "search_bok is not offered in this run" } }
+    if verifying && (a.is("propose_hypothesis") || a.is("propose_mitigation") || a.is("conclude")) { fail BadOutput { why: "a verification ends only with verify_mitigation or request_human" } }
+    if !verifying && a.is("verify_mitigation") { fail BadOutput { why: "verify_mitigation is only valid in a verification" } }
+    let known = sre.doc.items_at(r.context, "evidence")
+    let cited = a.cited()
+    let unknown: Vec<str> = []
+    if a.is("propose_hypothesis") || a.is("conclude") || a.is("verify_mitigation") {
+        for id in cited { if !known.any({ e => sre.doc.str_at(e, "evidence_id") == .Some(id.clone()) }) && !p.evidence.any({ e => e.id == id }) { unknown.push(id.clone()) } }
+    }
+    let hypotheses = sre.doc.items_at(r.context, "hypotheses")
+    let based = a.text("based_on_hypothesis")
+    if a.is("propose_mitigation") && !based.is_empty() && !hypotheses.any({ h => sre.doc.str_at(h, "hypothesis_id") == .Some(based.clone()) }) { unknown.push(based) }
+    if !unknown.is_empty() { fail BadOutput { why: "unknown references: ${std.text.join(unknown, ", ")}" } }
+    if a.is("verify_mitigation") && !p.evidence.any({ e => !e.empty && !is_unmeasured(e.source) && cited.contains(e.id) && !r.recalled.any({ m => m.id == e.id }) }) {
+        fail BadOutput { why: "cite evidence measured in this verification: what the investigation measured shows the service before the mitigation ran, and a query with no data shows nothing" }
+    }
+    if a.is("propose_hypothesis") && cited.all({ id =>
+        known.any({ e => sre.doc.str_at(e, "evidence_id") == .Some(id.clone()) && (sre.doc.truthy(e, "empty") || is_unmeasured(sre.doc.str_at(e, "source") ?? "")) })
+            || p.evidence.any({ e => e.id == id && (e.empty || is_unmeasured(e.source)) })
+    }) { fail BadOutput { why: "$UNMEASURED (${std.text.join(cited, ", ")}: empty or bok); cite a query with data" } }
+    if a.is("propose_mitigation") {
+        // The runtime proposes a mitigation only for a recorded, cited hypothesis.
+        if hypotheses.is_empty() { fail BadOutput { why: "propose a cited hypothesis before a mitigation" } }
+        if !r.offer_unreadable {
+            let service = sre.doc.str_at(sre.doc.object_at(r.context, "alert"), "service") ?? ""
+            if operation_problem(r.offer, service, sre.doc.get(a.v, "operation") ?? .Null) is .Some(why) { fail BadOutput { why: why.clone(), operation: true } }
+        }
+    }
+}
+
+/// The verdict the hypothesis gives each piece of evidence; one already measured empty stays.
+priv fn judge(mut evidence: Vec<Evidence>, a: Action, language: str) {
+    let verdicts = sre.doc.object_at(a.v, "verdicts")
+    for e in mut evidence {
+        if e.verdict is .Some(_) { continue }
+        let given = sre.doc.object_at(verdicts, e.id)
+        let verdict = sre.doc.str_at(given, "verdict") ?? ""
+        let finding = sre.doc.str_at(given, "finding") ?? ""
+        if (try sre.json.closed(given, ["verdict", "finding"])).is_ok() && sre.json.one_of(verdict, ["supports", "contradicts", "inconclusive"]) && sre.json.sized(finding, 1, 300) {
+            e.verdict = .Some(verdict)
+            e.finding = .Some(finding)
+        } else {
+            e.verdict = .Some("inconclusive")
+            e.finding = .Some(es(language, "El modelo no dio un veredicto válido.", "The model gave no valid verdict."))
+        }
+    }
+}
+
+pub fn investigate(g: Gateway, r: Request, limits: Limits) -> Result
+    needs { http.Client, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let p = Progress { evidence: r.recalled.clone(), steps: [], ids: [], mcp_ids: [], budget: limits.max_steps }
+    let feedback = ""
+    let refused: Vec<str> = []
+    let no_operation = es(r.language, "La mitigación propuesta no nombra una operación válida del deploy-executor", "The proposed mitigation names no valid deploy-executor operation")
+    while p.steps.len() < p.budget {
+        let turn_id = sre.incident.mint("turn")?
+        let prompt = assemble(r, p.evidence, p.steps, p.budget - p.steps.len(), feedback, refused, sre.time.now())
+        if !sre.json.sized(prompt, 0, MAX_TEXT) { return p.end("needs_human", .None, "assembled input exceeds the gateway limit") }
+        let replied = try g.respond(prompt, r.incident_id, r.run_id, "task_${turn_id[5..]}", limits.model_ms)
+        let reply = match replied {
+            .Ok(ok) => ok.clone()
+            .Err(e) => {
+                if e.request_id is .Some(id) && !p.ids.contains(id) { p.ids.push(id.clone()) }
+                let failure: Option<std.json.Value> = if e.status == 0 || e.status >= 500 { .Some(diagnostic("gateway_transport", e.kind, e.status, e.request_id)) } else { .None }
+                return match e.kind {
+                    .Denied => p.end("denied", .None, e.detail(), failure)
+                    .Transient => p.end("upstream_unavailable", .None, e.detail(), failure)
+                    .Rejected => p.end("needs_human", .None, e.detail())
+                }
+            }
+        }
+        p.ids.push(reply.request_id.clone())
+        let fits = sre.json.sized(reply.text, 0, MAX_TEXT)
+        let step = Step { turn_id, input: prompt, output: if fits { .Some(reply.text.clone()) } else { .None }, request_id: reply.request_id.clone(), at: sre.time.now() }
+        let read: std.Result<Action, BadOutput> = try {
+            if !fits { fail BadOutput { why: "output exceeds the 65536-character limit" } }
+            let a = parse_action(reply.text)?
+            admissible(a, r, p)?
+            a
+        }
+        let action = match read {
+            .Ok(a) => a.clone()
+            .Err(bad) => {
+                p.steps.push(step)
+                // Retried with the reason and still invalid: a person decides an operation, and
+                // anything else ends the run.
+                if !feedback.is_empty() {
+                    return if bad.operation { p.end("needs_human", .Some(human("$no_operation: ${bad.why}"))) } else { p.end("invalid_output", .None, bad.why) }
+                }
+                feedback = bad.why.clone()
+                if bad.operation {
+                    refused.push(bad.why.clone())
+                    // The model named a cause that can be told wrong: once per run it gets the
+                    // steps to measure another one instead of running out.
+                    if p.budget == limits.max_steps { p.budget = std.num.max(p.budget, p.steps.len() + limits.steps_after_refusal) }
+                    if p.steps.len() >= p.budget { return p.end("needs_human", .Some(human("$no_operation: ${bad.why}"))) }
+                    let hint = if r.collections.is_empty() { "" } else { ", and search authorized_bok_collections for how each candidate shows" }
+                    feedback.push("; ${p.budget - p.steps.len()} steps are left: before proposing again, measure what tells the cause apart from the operation just refused$hint, propose a hypothesis citing it, then its mitigation")
+                }
+                continue
+            }
+        }
+        feedback = ""
+        if action.is("propose_mitigation") && r.offer_unreadable {
+            p.steps.push(step)
+            return p.end("needs_human", .Some(human(es(r.language, "No se pudo leer el catálogo del deploy-executor: la mitigación la decide una persona.", "The deploy-executor's catalog could not be read: a person decides the mitigation."))))
+        }
+        if action.is("search_bok") {
+            if !r.collections.contains(action.text("collection")) {
+                p.steps.push(step)
+                return p.end("denied", .None, "bok collection not authorized: ${action.text("collection")}")
+            }
+            search(g, action, mut p, move step)?
+            continue
+        }
+        if !action.is("use_tool") {
+            p.steps.push(step)
+            if action.is("request_human") { return p.end("needs_human", .Some(action)) }
+            if action.is("propose_hypothesis") { judge(mut p.evidence, action, r.language) }
+            return p.end("completed", .Some(action))
+        }
+        let tool = action.text("tool")
+        if !r.tools.any({ t => t.name == tool }) {
+            p.steps.push(step)
+            return p.end("denied", .None, "tool not authorized: $tool")
+        }
+        let arguments = sre.doc.object_at(action.v, "arguments")
+        match (try g.collect(tool, arguments, limits.tool_ms)) {
+            .Ok(found) => {
+                if found.request_id is .Some(id) { p.ids.push(id.clone()); p.mcp_ids.push(id.clone()) }
+                p.evidence.push(Evidence {
+                    id: sre.incident.mint("ev")?, source: found.source.clone(), tool: .Some(tool.clone()), datasource_uid: found.datasource_uid.clone(), query: found.query.clone(),
+                    time_window: found.time_window.clone(), summary: found.summary.clone(), collected_at: sre.time.now(), request_id: found.request_id.clone(), empty: found.empty,
+                    verdict: if found.empty { .Some("inconclusive") } else { .None },
+                    finding: if found.empty { .Some(es(r.language, "La consulta no devolvió datos.", "The query returned no data.")) } else { .None },
+                })
+                p.invoked(move step, tool, arguments, found.summary)
+            }
+            .Err(e) => {
+                if e.request_id is .Some(id) { p.ids.push(id.clone()); p.mcp_ids.push(id.clone()) }
+                if e.code == .Some("upstream_invalid") {
+                    // The tool answered with an error for these arguments: the model can act on it.
+                    p.invoked(move step, tool, arguments, "tool error")
+                    feedback = "$tool answered with an error for those arguments"
+                    continue
+                }
+                p.steps.push(step)
+                let status = if e.kind is .Denied { "denied" } else if e.kind is .Rejected && e.status == 422 { "pre_dispatch_rejected" } else { "upstream_unavailable" }
+                let failure: Option<std.json.Value> = if e.timed_out { .Some(diagnostic("tool_timeout", .Transient, 0, .None)) }
+                    else if e.kind is .Transient && e.status >= 500 { .Some(diagnostic("gateway_transport", e.kind, e.status, e.request_id)) }
+                    else if e.kind is .Rejected && e.status == 200 { .Some(diagnostic("mcp_response_validation", e.kind, 200, e.request_id)) } else { .None }
+                return p.end(status, .None, "tool failed: $tool", failure)
+            }
+        }
+    }
+    p.end("max_steps", .None, "step budget of ${p.budget} exhausted")
+}
+
+/// One knowledge-base search. It explains mechanisms and is not evidence of the incident, so
+/// without it the run goes on and the model sees the failure as the search's result.
+priv fn search(g: Gateway, a: Action, mut p: Progress, move step: Step) needs { http.Client, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let collection = a.text("collection")
+    let asked = sre.doc.object([("collection", sre.doc.text(collection)), ("query", sre.doc.text(a.text("query")))])
+    let found = try g.search(collection, a.text("query"))
+    // A search is read-only: a transient failure is asked once more.
+    if found is .Err(e) && e.kind is .Transient { found = try g.search(collection, a.text("query")) }
+    match found {
+        .Err(e) => {
+            if e.request_id is .Some(id) && !p.ids.contains(id) { p.ids.push(id.clone()) }
+            let reason = match e.kind { .Transient => e.code ?? (if e.status == 0 { "network" } else { "${e.status}" }), .Denied => "denied", .Rejected => "rejected" }
+            p.invoked(move step, "bok.search", asked, "$BOK_UNAVAILABLE: $collection ($reason)")
+        }
+        .Ok(fragments) => {
+            let ids: Vec<str> = []
+            for f in fragments {
+                let id = sre.incident.mint("ev")?
+                ids.push(id.clone())
+                p.evidence.push(Evidence {
+                    id, source: "bok", tool: .Some("bok.search"), datasource_uid: .Some(collection.clone()), query: .Some(f.locator.clone()),
+                    summary: sre.incident.cut("${f.title} (${f.source_ref}): ${f.content}", 8000), collected_at: sre.time.now(), request_id: .Some(step.request_id.clone()),
+                })
+            }
+            p.invoked(move step, "bok.search", asked, if ids.is_empty() { "no results" } else { std.text.join(ids, ", ") })
+        }
+    }
+}

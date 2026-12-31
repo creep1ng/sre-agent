@@ -1,0 +1,151 @@
+/// Reading what an upstream answered: JSON that may be out of contract, and transport failures.
+namespace sre.responses
+
+/// How an outbound call failed before an answer could be read.
+@derive(Copy, Eq, Show)
+pub enum Unreachable { TimedOut, Unavailable }
+
+priv const MAX_ANSWER_BYTES: u64 = 67_108_864
+
+/// Sends `req`. `phase_ms` bounds connecting, waiting for the head and each read; `total_ms`
+/// bounds the whole exchange, 0 for no such bound.
+pub fn send(move req: http.ClientRequest, phase_ms: u64, total_ms: u64) -> http.ClientResponse
+    needs { http.Client } fails { Unreachable } {
+    let timeout = http.ClientTimeout { connect_ms: phase_ms, headers_ms: phase_ms, idle_ms: phase_ms, total_ms }
+    let bounded = req.with_timeout(timeout).with_max_response_bytes(MAX_ANSWER_BYTES)
+    http.Client.execute(bounded) catch {
+        http.ClientError.Request { kind: http.RequestError.Timeout { .. }, .. } => fail .TimedOut
+        _ => fail .Unavailable
+    }
+}
+
+/// The body as JSON. `NaN` and the infinities, which some upstreams write, read as `instead`.
+pub fn loose_json(body: [u8], instead: str) -> Option<std.json.Value> {
+    if sre.json.parse(body) is .Some(v) { return .Some(v) }
+    let text = std.text.from_utf8_slice(body) catch { _ => return .None }
+    if !text.contains("NaN") && !text.contains("Infinity") { return .None }
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        if quoted {
+            if c == '\\' && at + 1 < text.len() {
+                out.push_byte(c)
+                at += 1
+            } else if c == '"' { quoted = false }
+            out.push_byte(text.byte(at))
+            at += 1
+            continue
+        }
+        let word: u64 = if at_word(text, at, "NaN") { 3 } else if at_word(text, at, "Infinity") { 8 } else if at_word(text, at, "-Infinity") { 9 } else { 0 }
+        if word > 0 {
+            out.push_str(instead)
+            at += word
+            continue
+        }
+        if c == '"' { quoted = true }
+        out.push_byte(c)
+        at += 1
+    }
+    sre.json.parse(out)
+}
+
+priv fn at_word(text: str, at: u64, word: str) -> bool {
+    if text.len() - at < word.len() { return false }
+    for i in 0..word.len() { if text.byte(at + i) != word.byte(i) { return false } }
+    true
+}
+
+/// A number written without a fraction or an exponent.
+pub fn is_whole(n: std.json.Number) -> bool { !n.text.contains(".") && !n.text.contains("e") && !n.text.contains("E") }
+
+/// Whether `v` is a number equal to `n`, however it was written; `true` counts as 1.
+pub fn is_number(v: Option<std.json.Value>, n: i64) -> bool {
+    match v {
+        .Some(.Bool(b)) => n == (if b { 1 } else { 0 })
+        .Some(.Number(given)) => match Dec.parse(given.text) { .Some(d) => d.cmp(Dec.from_int(n)) is .Equal, .None => false }
+        _ => false
+    }
+}
+
+pub fn is_text(v: Option<std.json.Value>, want: str) -> bool { if v is .Some(.Str(s)) { s == want } else { false } }
+
+pub fn is_object(v: Option<std.json.Value>) -> bool { v is .Some(.Object { .. }) }
+
+/// The instant of an ISO 8601 text with a zone, or of whole Unix seconds, in its own zone:
+/// `2026-01-01T00:00:00.500000-05:00`, with `Z` for UTC.
+pub fn instant_text(v: Option<std.json.Value>) -> Option<str> {
+    match v {
+        .Some(.Number(n)) if is_whole(n) => {
+            let seconds = std.num.parse_i64(n.text) catch { _ => return .None }
+            if seconds < -62_135_596_800 || seconds > 253_402_300_799 { return .None }
+            .Some(sre.time.Ts { micros: seconds * 1_000_000 }.iso())
+        }
+        .Some(.Str(s)) => zoned(s.replace("Z", "+00:00"))
+        _ => .None
+    }
+}
+
+/// Date, any one separator, and a time, each with or without its own punctuation.
+priv fn zoned(s: str) -> Option<str> {
+    for i in 0..s.len() { if s.byte(i) > 127 { return .None } }
+    let dashed = s.len() > 4 && s.byte(4) == '-'
+    let date_end: u64 = if dashed { 10 } else { 8 }
+    if s.len() < date_end + 3 { return .None }
+    let date = s[0..date_end].clone()
+    if !dashed { date = "${date[0..4]}-${date[4..6]}-${date[6..8]}" }
+    let clock = s[date_end + 1..].clone()
+    let sign_at = clock.find("+") catch { _ => clock.find("-") catch { _ => return .None } }
+    let zone_text = clock[sign_at + 1..].clone()
+    let time_text = clock[0..sign_at].clone()
+    let zone = clock_parts(zone_text)?
+    let time = clock_parts(time_text)?
+    if zone.2 != "00" || !zone.3.is_empty() { return .None }
+    let offset = "${clock[sign_at..sign_at + 1]}${zone.0}:${zone.1}"
+    let fraction = "${time.3}000000"[0..6].clone()
+    let stamp = "${date}T${time.0}:${time.1}:${time.2}"
+    if fraction != "000000" { stamp = "$stamp.$fraction" }
+    let _ = sre.time.parse("$stamp$offset") catch { _ => return .None }
+    .Some(if offset == "+00:00" || offset == "-00:00" { "${stamp}Z" } else { "$stamp$offset" })
+}
+
+/// `HH[[:]MM[[:]SS[(.|,)digits]]]` as hours, minutes, seconds and the fraction's digits.
+priv fn clock_parts(s: str) -> Option<(str, str, str, str)> {
+    let cut = s.find(".") catch { _ => s.find(",") catch { _ => s.len() } }
+    let fraction = if cut < s.len() { s[cut + 1..].clone() } else { "" }
+    if cut < s.len() && fraction.is_empty() { return .None }
+    let whole = s[0..cut].clone()
+    let colons = whole.len() > 2 && whole.byte(2) == ':'
+    let parts: Vec<str> = []
+    if colons { parts = whole.split(":") } else {
+        if whole.len() % 2 != 0 { return .None }
+        for i in 0..whole.len() / 2 { parts.push(whole[i * 2..i * 2 + 2].clone()) }
+    }
+    if parts.is_empty() || parts.len() > 3 || (!fraction.is_empty() && parts.len() != 3) { return .None }
+    for part in parts { if part.len() != 2 || !digits_only(part) { return .None } }
+    if !digits_only(fraction) { return .None }
+    while parts.len() < 3 { parts.push("00") }
+    .Some((parts[0].clone(), parts[1].clone(), parts[2].clone(), fraction))
+}
+
+pub fn digits_only(s: str) -> bool { sre.vocabulary.all(s, { c => c >= '0' && c <= '9' }) }
+
+test "loose JSON reads the constants that are not JSON, outside text only" {
+    let v = loose_json(std.bytes.of_str(r#"{"a": NaN, "b": "NaN \" -Infinity", "c": [-Infinity]}"#), "null") ?? std.json.Value.Null
+    assert sre.json.canonical(v) == r#"{"a":null,"b":"NaN \" -Infinity","c":[null]}"#
+    assert loose_json(std.bytes.of_str("{NaN"), "null") is .None
+}
+
+test "an instant keeps its zone" {
+    let cases = [
+        ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+        ("2026-01-01 00:00:00.5-05:00", "2026-01-01T00:00:00.500000-05:00"),
+        ("20260101T000000Z", "2026-01-01T00:00:00Z"),
+        ("2026-01-01T00:00:00,123456789+0530", "2026-01-01T00:00:00.123456+05:30"),
+        ("2026-01-01T00Z", "2026-01-01T00:00:00Z"),
+    ]
+    for c in cases { assert instant_text(.Some(.Str(c.0.clone()))) == .Some(c.1.clone()) }
+    for bad in ["2026-01-01", "2026-02-30T00:00:00Z", "2026-01-01T00:00:00", "yesterday at noon"] { assert instant_text(.Some(.Str(bad.clone()))) is .None }
+    assert instant_text(sre.json.member(sre.json.parse(r#"{"a":-1}"#) ?? std.json.Value.Null, "a")) == .Some("1969-12-31T23:59:59Z")
+}

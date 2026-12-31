@@ -1,0 +1,129 @@
+/// What the deploy-executor may run, who runs it and what it ran. The executor's catalog, the
+/// grant an approval passes and the audit are joined here, never in the browser.
+namespace sre.execution
+
+/// Attempts read from the audit, runs an attempt may belong to, attempts shown per operation.
+priv const AUDIT_WINDOW: i64 = 50
+priv const RUN_WINDOW: i64 = 200
+priv const SHOWN: u64 = 5
+
+/// One operation of one service. Its parameters are unknown when the executor did not answer.
+priv struct Offered { service: str, operation: str, parameters: Option<Vec<std.json.Value>> }
+
+@derive(sql.Row)
+priv struct Registered { resource_id: str }
+
+@derive(sql.Row)
+priv struct Attempt { occurred_at: sre.time.Ts, outcome: str, reason_code: Option<str>, operation: Option<str>, run: Option<str> }
+
+@derive(sql.Row)
+priv struct RecentRun { run_id: str, incident_id: str }
+
+@derive(sql.Row)
+priv struct Approval { document: sre.incident.Json, display_name: Option<str> }
+
+pub fn read_catalog() -> std.json.Value needs { sql.Db, sre.Runtime, http.Client, std.sys.Clock } fails { sql.Error } {
+    let (status, offered) = offered_operations()?
+    let agent = configured_agent()?
+    let attempts = latest_attempts(offered)?
+    let names: Vec<str> = []
+    for o in offered { if !names.contains(o.service) { names.push(o.service.clone()) } }
+    names.sort()
+    let services: Vec<std.json.Value> = []
+    for name in names {
+        let operations: Vec<std.json.Value> = []
+        for i in 0..offered.len() {
+            let o = offered[i].clone()
+            if o.service != name { continue }
+            let runner: std.json.Value = .Null
+            if agent is .Some(a) && sre.gate.evaluate(a.principal, sre.gate.scope("mitigation.execute", "service_operation", "${o.service}:${o.operation}"))?.allowed() {
+                runner = sre.doc.object([("principal_id", sre.doc.text(a.principal.principal_id)), ("display_name", sre.doc.text(a.principal.display_name))])
+            }
+            operations.push(sre.doc.object([
+                ("operation", sre.doc.text(o.operation)), ("parameters", if o.parameters is .Some(p) { sre.doc.list(p) } else { .Null }), ("runner", runner), ("executions", sre.doc.list(attempts[i])),
+            ]))
+        }
+        services.push(sre.doc.object([("service", sre.doc.text(name)), ("operations", sre.doc.list(operations))]))
+    }
+    sre.doc.object([("executor_status", sre.doc.text(status)), ("services", sre.doc.list(services))])
+}
+
+priv fn offered_operations() -> (str, Vec<Offered>) needs { sql.Db, sre.Runtime, http.Client } fails { sql.Error } {
+    let url = sre.Runtime.setting("DEPLOY_EXECUTOR_URL")
+    let out: Vec<Offered> = []
+    let catalog: Option<(u16, std.json.Value)> = if url is .Some(u) { fetch(http.ClientRequest.get("$u/v1/catalog").with_timeout(http.ClientTimeout { total_ms: 5_000 })) } else { .None }
+    let readable = catalog is .Some(c) && c.0 < 300 && sre.doc.get(c.1, "services") is .Some(.List(_))
+    if !readable {
+        // The registered resources, with their parameters unknown.
+        for r in sql"SELECT resource_id FROM resources WHERE resource_type = 'service_operation' AND status = 'active' ORDER BY resource_id".query_as<Registered>()? {
+            let at = r.resource_id.find(":") catch { _ => r.resource_id.len() }
+            out.push(Offered { service: r.resource_id[0..at].clone(), operation: if at < r.resource_id.len() { r.resource_id[at + 1..].clone() } else { "" }, parameters: .None })
+        }
+        return (if url is .Some(_) { "unavailable" } else { "not_configured" }, out)
+    }
+    let services = if catalog is .Some(c) { sre.doc.items_at(c.1, "services") } else { [] }
+    for entry in services {
+        let service = sre.doc.str_at(entry, "service") ?? ""
+        let flags = sre.doc.object_at(entry, "flags")
+        let operations = sre.doc.items_at(entry, "operations")
+        let tags: Option<Vec<str>> = .None
+        if operations.any({ o => sre.doc.str_at(o, "operation") == .Some("deployment.rollback") }) {
+            let view = offer(service) catch { _ => .None }
+            if view is .Some(v) { tags = .Some(v.tags.filter({ t => !v.running_image.ends_with(":$t") })) }
+        }
+        for item in operations {
+            let parameters: Vec<std.json.Value> = []
+            for name in sre.investigation.strings(item, "parameters") {
+                let allowed: Option<Vec<str>> = match name { "to_tag" => tags.clone(), "flag" => .Some(sorted(sre.doc.keys(flags))), "variant" => .Some(variants(flags)), _ => .None }
+                parameters.push(sre.doc.object([("name", sre.doc.text(name)), ("allowed", if allowed is .Some(a) { sre.doc.list(a.map({ t => sre.doc.text(t) })) } else { .Null })]))
+            }
+            out.push(Offered { service: service.clone(), operation: sre.doc.str_at(item, "operation") ?? "", parameters: .Some(parameters) })
+        }
+    }
+    ("available", out)
+}
+
+priv fn sorted(move items: Vec<str>) -> Vec<str> { items.sort(); items }
+
+priv fn variants(flags: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for flag in sre.doc.keys(flags) { for v in sre.investigation.strings(sre.doc.object_at(flags, flag), "allowed") { if !out.contains(v) { out.push(v.clone()) } } }
+    sorted(move out)
+}
+
+/// The latest attempts of each offered operation. The audit keeps references only, so an attempt
+/// is matched to its operation and to a recent run by computing theirs again.
+priv fn latest_attempts(offered: Vec<Offered>) -> Vec<Vec<std.json.Value>> needs { sql.Db, sre.Runtime } fails { sql.Error } {
+    let out: Vec<Vec<std.json.Value>> = offered.map({ _ => [] })
+    // Nothing runs without the audit key, so nothing ran.
+    if offered.is_empty() || sre.Runtime.setting("AUDIT_HMAC_KEY") is .None { return out }
+    let digests = offered.map({ o => sre.gate.reference("resource", "service_operation/${o.service}:${o.operation}").digest })
+    let attempts = sql"SELECT occurred_at, outcome, reason_code, resource->'resource_ref'->>'digest' AS operation, correlation->'run_ref'->>'digest' AS run FROM audit_events WHERE operation = 'mitigation.execute' ORDER BY occurred_at DESC LIMIT $AUDIT_WINDOW".query_as<Attempt>()?
+    if attempts.is_empty() { return out }
+    let runs: Map<str, RecentRun> = []
+    for r in sql"SELECT run_id, incident_id FROM incident.runs ORDER BY created_at DESC LIMIT $RUN_WINDOW".query_as<RecentRun>()? { runs.insert(sre.gate.reference("run_id", r.run_id).digest.clone(), r.clone()) }
+    for a in attempts {
+        let i = digests.find_index({ d => a.operation == .Some(d.clone()) }) ?? continue
+        if out[i].len() >= SHOWN { continue }
+        let run = runs.lookup(a.run ?? "")
+        let approved_by: std.json.Value = .Null
+        let incident: std.json.Value = .Null
+        if run is .Some(r) {
+            incident = sre.doc.text(r.incident_id)
+            // The run's earliest approval at or after the attempt: a decision is recorded once
+            // the attempt is answered.
+            let approval = sql"SELECT d.document, p.display_name FROM incident.decisions d LEFT JOIN principals p ON p.principal_id = d.document->'actor_reference'->>'principal_id' WHERE d.run_id = ${r.run_id} AND d.document->>'decision_point' = 'mitigation_approval' AND d.decided_at >= ${a.occurred_at} ORDER BY d.decided_at LIMIT 1".query_opt<Approval>()?
+            if approval is .Some(d) {
+                let who = sre.incident.actor_view(d.document.value)
+                if sre.doc.is_object(who) {
+                    approved_by = sre.doc.object([("principal_id", sre.doc.get(who, "principal_id") ?? .Null), ("display_name", if sre.doc.filled(who, "display_name") is .Some(n) { sre.doc.text(n) } else { sre.doc.opt(d.display_name) })])
+                }
+            }
+        }
+        out[i].push(sre.doc.object([
+            ("occurred_at", sre.doc.text(a.occurred_at.iso())), ("outcome", sre.doc.text(match a.outcome { "success" => "succeeded", "denied" => "refused", _ => "failed" })),
+            ("reason_code", sre.doc.opt(a.reason_code)), ("incident_id", incident), ("approved_by", approved_by),
+        ]))
+    }
+    out
+}

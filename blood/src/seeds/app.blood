@@ -1,0 +1,93 @@
+/// Explicit, deterministic bootstrap for the local governance store.
+///
+///     seeds                              create the graph, or converge the one that is there
+///     seeds --check-routing              exit 2 and name what drifted from the configured routing
+///     seeds --reconcile-routing SHA256   rewrite the aliases, if nothing changed since the check
+///     seeds --seed-mcp                   the demo's MCP server, tools and grants
+namespace sre.seeds
+
+priv enum Action { Seed, Check, Reconcile { digest: str }, Mcp }
+
+priv const USAGE: str = "usage: seeds [--check-routing | --reconcile-routing EXPECTED_SHA256 | --seed-mcp]"
+
+priv fn read_action(args: Vec<str>) -> Option<Action> {
+    let found: Vec<Action> = []
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--check-routing" => found.push(.Check)
+            "--seed-mcp" => found.push(.Mcp)
+            "--reconcile-routing" => {
+                i += 1
+                if i >= args.len() || args[i].starts_with("-") { return .None }
+                found.push(.Reconcile { digest: args[i].clone() })
+            }
+            _ => {
+                if !args[i].starts_with("--reconcile-routing=") { return .None }
+                found.push(.Reconcile { digest: args[i][20..].clone() })
+            }
+        }
+        i += 1
+    }
+    if found.len() > 1 { return .None }
+    .Some(if found.is_empty() { Action.Seed } else { found[0].clone() })
+}
+
+priv fn act(action: Action) -> u8
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { Stopped, sql.Error } {
+    match action {
+        .Mcp => say(if seed_mcp()? { "mcp seed created" } else { "mcp seed converged" })
+        .Check => {
+            let routes = read_routes()?
+            let drift = routing_drift(routes)?
+            if !drift.is_empty() {
+                say("routing_status: drifted digest=${routing_digest(routes)?} $drift")
+                return 2
+            }
+            say("routing_status: converged")
+        }
+        .Seed => say(if seed(read_keys()?, read_routes()?, .None)? { "seed created" } else { "seed converged" })
+        .Reconcile { digest } => {
+            let _ = seed(read_keys()?, read_routes()?, .Some(digest.clone()))?
+            say("seed routing reconciled")
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let .Some(action) = read_action(std.os.args()) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let url = std.sys.Env.var("DATABASE_URL") ?? ""
+        if url.is_empty() {
+            std.sys.Stdio.eprintln("DATABASE_URL is required")
+            return 1
+        }
+        try {
+            let pool = sql.pg.Pool.open(sql.pg.PoolConfig { max_size: 1, ..sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?) })?
+            defer pool.close()
+            let secret = std.sys.Random.bytes(32)?
+            provide { sql.pg.Pooled(pool), sre.Runtime.Live([], "", move secret) } {
+                act(action) catch {
+                    Stopped { why } => { std.sys.Stdio.eprintln(why); 1 }
+                    _ => { std.sys.Stdio.eprintln("the seed stopped on a storage failure"); 1 }
+                }
+            }
+        } catch {
+            _ => { std.sys.Stdio.eprintln("the seed could not start; check DATABASE_URL"); 1 }
+        }
+    }
+}
+
+test "one action at a time, and a reconcile needs its digest" {
+    assert read_action([]) is .Some(.Seed)
+    assert read_action(["--check-routing"]) is .Some(.Check)
+    assert read_action(["--reconcile-routing", "abc"]) is .Some(.Reconcile { .. })
+    assert read_action(["--reconcile-routing=abc"]) is .Some(.Reconcile { .. })
+    assert read_action(["--reconcile-routing"]) is .None
+    assert read_action(["--check-routing", "--seed-mcp"]) is .None
+    assert read_action(["--nope"]) is .None
+}

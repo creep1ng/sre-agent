@@ -1,0 +1,200 @@
+/// The resource catalog: what the platform's resources are, who owns them, and who can find them.
+namespace sre.control
+
+pub const CATALOG_CREATE: Operation = Operation { name: "catalog.create", action: "admin.write", resource_id: "catalog", reason: .Some("grant_matched") }
+pub const CATALOG_LIST: Operation = Operation { name: "catalog.list", action: "admin.read", resource_id: "catalog", reason: .Some("grant_matched") }
+pub const CATALOG_READ: Operation = Operation { name: "catalog.read", action: "admin.read", resource_id: "catalog", reason: .Some("grant_matched") }
+
+@derive(std.Json)
+priv struct Discoverability { display_name: str, visibility: str, description: str, tags: Vec<str> }
+
+@derive(std.Json)
+priv struct CatalogEntry {
+    resource_type: str
+    resource_id: str
+    owner_id: str
+    status: str
+    source: str
+    source_ref: str
+    discoverability: Discoverability
+}
+
+@derive(std.Json)
+priv struct CatalogPage { items: Vec<CatalogEntry>, limit: i64, truncated: bool }
+
+@derive(sql.Row)
+priv struct CatalogRow {
+    resource_type: str
+    resource_id: str
+    status: str
+    owner_id: Option<str>
+    source: Option<str>
+    source_ref: Option<str>
+    display_name: Option<str>
+    visibility: Option<str>
+    description: Option<str>
+    tags: Option<str>
+    updated_at: sre.time.Ts
+}
+
+priv fn catalog_columns() -> sql.Query { sql"resource_type, resource_id, status, owner_id, source, source_ref, display_name, visibility, description, tags, updated_at" }
+
+priv fn find_entry(kind: str, id: str) -> Option<CatalogRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${catalog_columns()} FROM resources WHERE resource_type = $kind AND resource_id = $id".query_opt<CatalogRow>()?
+}
+
+/// The tags of a stored row, whose type no constraint fixes: a text or an object reads as its
+/// characters or its names, and a number or a boolean cannot be read.
+priv fn stored_tags(text: Option<str>) -> Vec<str> fails { sre.json.Invalid } {
+    let out: Vec<str> = []
+    let kept = sre.json.parse(std.bytes.of_str(text ?? "null")) ?? fail sre.json.Invalid {}
+    match kept {
+        .Null => {}
+        .Str(s) => for ch in s.chars() {
+            let one = std.bytes.Bytes.new()
+            let _ = one.push_scalar(ch)
+            out.push(one.to_str() ?? "")
+        }
+        .Object { keys, .. } => for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+        .List(items) => for i in 0..items.len() {
+            if items.get(i) is .Str(tag) { out.push(tag.clone()) } else { fail sre.json.Invalid {} }
+        }
+        _ => fail sre.json.Invalid {}
+    }
+    out
+}
+
+/// Fails unless the entry keeps the catalog's contract: its source owns its type, the type has
+/// its state, and its tags are distinct.
+priv fn check_entry(e: CatalogEntry) fails { sre.json.Invalid } {
+    let owner = source_of(e.resource_type) ?? fail sre.json.Invalid {}
+    must(e.source == owner && has_state(e.resource_type, e.status))?
+    must(is_catalog_id(e.resource_id) && is_catalog_id(e.source_ref) && sre.vocabulary.is_identifier(e.owner_id))?
+    let shown = e.discoverability
+    must(sre.json.sized(shown.display_name, 1, 200) && sre.json.sized(shown.description, 0, 500))?
+    must(is_visibility(shown.visibility) && are_tags(shown.tags))?
+}
+
+/// A stored row as a catalog entry. A row outside the contract cannot be read: lists leave it out
+/// and a read finds none.
+priv fn catalog_entry(r: CatalogRow) -> CatalogEntry fails { sre.json.Invalid } {
+    let e = CatalogEntry {
+        resource_type: r.resource_type.clone(),
+        resource_id: r.resource_id.clone(),
+        owner_id: (r.owner_id ?? "").clone(),
+        status: r.status.clone(),
+        source: (r.source ?? "").clone(),
+        source_ref: (r.source_ref ?? "").clone(),
+        discoverability: Discoverability {
+            display_name: (r.display_name ?? "").clone(),
+            visibility: (r.visibility ?? "").clone(),
+            description: (r.description ?? "").clone(),
+            tags: stored_tags(r.tags)?,
+        },
+    }
+    check_entry(e)?
+    e
+}
+
+/// A closed create body. An `llm_model` is created as a model alias, never here.
+priv fn catalog_body(raw: std.json.Value) -> CatalogEntry fails { sre.json.Invalid } {
+    sre.json.closed(raw, ["resource_type", "resource_id", "owner_id", "source", "source_ref", "status", "discoverability"])?
+    let shown = sre.json.member(raw, "discoverability") ?? fail sre.json.Invalid {}
+    sre.json.closed(shown, ["display_name", "visibility", "description", "tags"])?
+    let e = CatalogEntry {
+        resource_type: sre.json.text(raw, "resource_type")?,
+        resource_id: sre.json.text(raw, "resource_id")?,
+        owner_id: sre.json.text(raw, "owner_id")?,
+        status: sre.json.text(raw, "status")?,
+        source: sre.json.text(raw, "source")?,
+        source_ref: sre.json.text(raw, "source_ref")?,
+        discoverability: Discoverability {
+            display_name: sre.json.text(shown, "display_name")?,
+            visibility: sre.json.text(shown, "visibility")?,
+            description: sre.json.text(shown, "description")?,
+            tags: sre.json.texts(shown, "tags")?,
+        },
+    }
+    must(e.resource_type != "llm_model")?
+    check_entry(e)?
+    e
+}
+
+pub fn create_entry(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sql.Error } {
+    let key = idempotency_key(req)?
+    let raw = body(req)?
+    let e = catalog_body(raw) catch { _ => fail invalid() }
+    let a = admit(mut c, req, CATALOG_CREATE)?
+    let bound = sre.gate.binding(a, "POST", "/v1/catalog/resources", key, sre.json.sha256(sre.json.tree(e)), "${e.resource_type}/${e.resource_id}")
+    let made: Made = try {
+        sql.tx { mut tx => provide { sql.InTx(tx.id()) } { entry_once(mut c, bound, e)? } }?
+    } catch {
+        sre.gate.KeyConflict {} | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail idempotency_conflict()
+        e => fail e
+    }
+    made_response(mut c, made)
+}
+
+priv fn entry_once(mut c: sre.gate.Call, bound: sre.gate.Binding, e: CatalogEntry) -> Made
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sre.gate.KeyConflict, sql.Error } {
+    if bound.claim()? is .Some(replay) {
+        let kept = stored<CatalogEntry>(replay)?
+        return kept
+    }
+    insert_entry(e, sre.time.now())?
+    let payload = sre.json.tree(e)
+    bound.remember(payload)?
+    record(mut c, CATALOG_CREATE, 201)?
+    Made { status: 201, payload }
+}
+
+priv fn insert_entry(e: CatalogEntry, now: sre.time.Ts) needs { sql.Db } fails { sql.Error } {
+    let shown = e.discoverability
+    let tags = std.json.encode(shown.tags)
+    let _ = sql"INSERT INTO resources (resource_type, resource_id, status, updated_at, owner_id, source, source_ref, display_name, visibility, description, tags) VALUES (${e.resource_type}, ${e.resource_id}, ${e.status}, $now, ${e.owner_id}, ${e.source}, ${e.source_ref}, ${shown.display_name}, ${shown.visibility}, ${shown.description}, $tags)".exec()?
+}
+
+/// Hidden and inactive entries are never listed; revoked and other states are.
+pub fn list_entries(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let q = query(req, ["resource_type", "owner_id", "status", "visibility", "limit"])?
+    let limit = page_limit(q)?
+    let filter = sql"source IS NOT NULL AND visibility <> 'hidden' AND status <> 'inactive'"
+    if q.lookup("resource_type") is .Some(kind) {
+        if source_of(kind) is .None { fail invalid() }
+        filter = sql"$filter AND resource_type = $kind"
+    }
+    if q.lookup("owner_id") is .Some(owner) {
+        if !sre.vocabulary.is_identifier(owner) { fail invalid() }
+        filter = sql"$filter AND owner_id = $owner"
+    }
+    if q.lookup("status") is .Some(status) {
+        if !sre.json.one_of(status, ["registered", "draft", "published", "indexing", "active", "inactive", "revoked"]) { fail invalid() }
+        filter = sql"$filter AND status = $status"
+    }
+    if q.lookup("visibility") is .Some(shown) {
+        if !is_visibility(shown) { fail invalid() }
+        filter = sql"$filter AND visibility = $shown"
+    }
+    let _ = admit(mut c, req, CATALOG_LIST)?
+    let rows = sql"SELECT ${catalog_columns()} FROM resources WHERE $filter ORDER BY resource_type, resource_id LIMIT ${limit + 1}".query_as<CatalogRow>()?
+    let truncated = rows.len().to_i64() > limit
+    rows.truncate(limit.to_u64())
+    let items: Vec<CatalogEntry> = []
+    for r in rows { if (try catalog_entry(r)) is .Ok(e) { items.push(e.clone()) } }
+    http.Response.json(200, CatalogPage { items, limit, truncated })
+}
+
+/// An entry a caller may find: hidden and inactive ones read as missing.
+pub fn get_entry(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let kind = sre.wire.param(req, 0)
+    let id = sre.wire.param(req, 1)
+    if source_of(kind) is .None || !is_catalog_id(id) { fail invalid() }
+    let _ = admit(mut c, req, CATALOG_READ)?
+    let row = find_entry(kind, id)? ?? fail not_found()
+    let e = catalog_entry(row) catch { _ => fail not_found() }
+    if e.discoverability.visibility == "hidden" || e.status == "inactive" { fail not_found() }
+    http.Response.json(200, e)
+}

@@ -1,0 +1,365 @@
+/// The local governance graph: four principals with their keys, the two agents' model aliases and
+/// the administrator's grants. A rerun converges: it adds what is missing, restores a revoked seed
+/// grant, and stops on anything else that differs.
+namespace sre.seeds
+
+/// 2026-08-22T00:00:00Z
+priv const SEED_TIME: sre.time.Ts = sre.time.Ts { micros: 1_787_356_800_000_000 }
+
+priv const PRINCIPALS: [(str, str, str); 4] = [
+    ("admin-human", "human", "Admin human"),
+    ("demo-human", "human", "Demo human"),
+    ("incident-harness", "agent", "Incident harness"),
+    ("restricted-harness", "agent", "Restricted harness"),
+]
+
+/// Each administrative resource and what the administrator may do to it.
+priv const ADMIN: [(str, bool, bool); 8] = [
+    ("principals", true, true),
+    ("credentials", true, true),
+    ("model_aliases", true, true),
+    ("usage", true, false),
+    ("consumption_limits", true, true),
+    ("catalog", true, true),
+    ("grants", true, true),
+    ("audit", true, false),
+]
+
+priv const CONTROL: str = "administrative_control"
+
+priv struct Grant { id: str, principal: str, action: str, resource_type: str, resource: str }
+
+@derive(sql.Row)
+priv struct GrantRow {
+    grant_id: str
+    principal_id: str
+    action: str
+    resource_type: str
+    resource_id: str
+    effect: str
+    status: str
+    created_at: sre.time.Ts
+}
+
+@derive(sql.Row)
+priv struct ResourceRow {
+    resource_id: str
+    status: str
+    model_alias_id: Option<str>
+    alias: Option<str>
+    concrete_model: Option<str>
+    router: Option<str>
+    inference_provider: Option<str>
+    owner_id: Option<str>
+    source: Option<str>
+    source_ref: Option<str>
+    visibility: Option<str>
+}
+
+@derive(sql.Row)
+priv struct PrincipalRow { principal_id: str, kind: str, display_name: str, status: str, created_at: sre.time.Ts, updated_at: sre.time.Ts }
+
+@derive(sql.Row)
+priv struct CredentialRow {
+    credential_id: str
+    principal_id: str
+    prefix: str
+    key_hash: str
+    status: str
+    created_at: sre.time.Ts
+    expires_at: Option<sre.time.Ts>
+    revoked_at: Option<sre.time.Ts>
+}
+
+priv fn conflict(what: str) -> Stopped { Stopped { why: "seed_state_conflict: $what" } }
+
+priv fn admin_grants() -> Vec<Grant> {
+    let out: Vec<Grant> = []
+    for (resource, reads, writes) in ADMIN {
+        for (verb, given) in [("read", reads), ("write", writes)] {
+            if !given { continue }
+            out.push(Grant {
+                id: "grant-admin-human-admin-$verb-${resource.replace("_", "-")}",
+                principal: "admin-human",
+                action: "admin.$verb",
+                resource_type: CONTROL,
+                resource: resource.clone(),
+            })
+        }
+    }
+    out
+}
+
+priv fn route_grant(r: Route) -> Grant {
+    Grant {
+        id: "grant-incident-harness-invoke-${r.alias}",
+        principal: "incident-harness",
+        action: "invoke",
+        resource_type: "llm_model",
+        resource: r.alias.clone(),
+    }
+}
+
+priv fn find_grant(id: str) -> Option<GrantRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT grant_id, principal_id, action, resource_type, resource_id, effect, status, created_at FROM grants WHERE grant_id = $id".query_opt<GrantRow>()?
+}
+
+priv fn find_resource(resource_type: str, id: str) -> Option<ResourceRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT resource_id, status, model_alias_id, alias, concrete_model, router, inference_provider, owner_id, source, source_ref, visibility FROM resources WHERE resource_type = $resource_type AND resource_id = $id".query_opt<ResourceRow>()?
+}
+
+priv fn insert_grant(g: Grant, at: sre.time.Ts) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO grants (grant_id, principal_id, action, resource_type, resource_id, effect, status, created_at) VALUES (${g.id}, ${g.principal}, ${g.action}, ${g.resource_type}, ${g.resource}, 'allow', 'active', $at)".exec()?
+}
+
+priv fn insert_route(r: Route) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO resources (resource_type, resource_id, status, model_alias_id, alias, concrete_model, router, inference_provider, owner_id, source, source_ref, display_name, visibility, description, tags) VALUES ('llm_model', ${r.alias}, 'active', ${r.alias}, ${r.alias}, ${r.model}, 'openrouter', ${r.provider}, ${r.alias}, 'model_alias', ${r.alias}, ${r.alias}, 'private', '', '[]')".exec()?
+}
+
+priv fn rewrite_route(r: Route) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE resources SET status = 'active', model_alias_id = ${r.alias}, alias = ${r.alias}, concrete_model = ${r.model}, router = 'openrouter', inference_provider = ${r.provider}, owner_id = ${r.alias}, source = 'model_alias', source_ref = ${r.alias}, display_name = ${r.alias}, visibility = 'private', description = '', tags = '[]' WHERE resource_type = 'llm_model' AND resource_id = ${r.alias}".exec()?
+}
+
+/// Administrative rows carry no model or catalog metadata: those columns stay NULL.
+priv fn insert_control(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO resources (resource_type, resource_id, status) VALUES ($CONTROL, $id, 'active')".exec()?
+}
+
+/// Creates the graph, or converges the one that is there. True when it was created. `expected` is
+/// the digest of the routing `--check-routing` reported: with it the aliases are also rewritten to
+/// the configured routing, unless they changed since.
+priv fn seed(keys: Vec<str>, routes: Vec<Route>, expected: Option<str>) -> bool
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Stopped } {
+    try {
+        sql.tx { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                let _ = sql"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE".exec()?
+                let _ = sql"SELECT pg_advisory_xact_lock(112024)::text".query_as<Locked>()?
+                if exists(routes)? {
+                    converge(keys, routes, expected)?
+                    false
+                } else {
+                    create(keys, routes)?
+                    true
+                }
+            }
+        }?
+    } catch {
+        Stopped { why } => fail Stopped { why }
+        _ => fail conflict("database_constraint")
+    }
+}
+
+@derive(sql.Row)
+priv struct Locked { pg_advisory_xact_lock: str }
+
+/// Whether any principal, credential, alias or alias grant of the seed is there.
+priv fn exists(routes: Vec<Route>) -> bool needs { sql.Db } fails { sql.Error } {
+    for (id, _, _) in PRINCIPALS { if find_principal(id)? is .Some(_) || find_credential(id)? is .Some(_) { return true } }
+    for r in routes { if find_resource("llm_model", r.alias)? is .Some(_) || find_grant(route_grant(r).id)? is .Some(_) { return true } }
+    false
+}
+
+priv fn find_principal(id: str) -> Option<PrincipalRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT principal_id, kind, display_name, status, created_at, updated_at FROM principals WHERE principal_id = $id".query_opt<PrincipalRow>()?
+}
+
+priv fn find_credential(principal: str) -> Option<CredentialRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT credential_id, principal_id, prefix, key_hash, status, created_at, expires_at, revoked_at FROM credentials WHERE credential_id = ${"credential-$principal"}".query_opt<CredentialRow>()?
+}
+
+priv fn create(keys: Vec<str>, routes: Vec<Route>) needs { sql.Db, sre.Runtime, std.sys.Random } fails { sql.Error } {
+    for (id, kind, name) in PRINCIPALS {
+        let _ = sql"INSERT INTO principals (principal_id, kind, display_name, status, created_at, updated_at) VALUES ($id, $kind, $name, 'active', $SEED_TIME, $SEED_TIME)".exec()?
+    }
+    for i in 0..keys.len() {
+        let salt = std.sys.Random.bytes(16) catch { _ => fail sql.Error.Internal }
+        let hash = sre.Runtime.scrypt_encode(keys[i], salt)
+        let _ = sql"INSERT INTO credentials (credential_id, principal_id, prefix, key_hash, status, created_at) VALUES (${"credential-${PRINCIPALS[i].0}"}, ${PRINCIPALS[i].0}, ${keys[i][0..8].clone()}, $hash, 'active', $SEED_TIME)".exec()?
+    }
+    for r in routes { insert_route(r)? }
+    for r in routes { insert_grant(route_grant(r), SEED_TIME)? }
+    for (id, _, _) in ADMIN { insert_control(id)? }
+    for g in admin_grants() { insert_grant(g, SEED_TIME)? }
+}
+
+priv fn converge(keys: Vec<str>, routes: Vec<Route>, expected: Option<str>)
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Stopped, sql.Error } {
+    if expected is .Some(digest) && routing_digest(routes)? != digest { fail conflict("routing_snapshot_changed") }
+    for r in routes {
+        if find_resource("llm_model", r.alias)? is .None { insert_route(r)? }
+    }
+    for r in routes {
+        if find_grant(route_grant(r).id)? is .None { insert_grant(route_grant(r), SEED_TIME)? }
+        if expected is .Some(_) { rewrite_route(r)? }
+    }
+    // A database seeded before these resources existed keeps its data and gains them.
+    for (id, _, _) in ADMIN { if find_resource(CONTROL, id)? is .None { insert_control(id)? } }
+    for g in admin_grants() { if find_grant(g.id)? is .None { insert_grant(g, SEED_TIME)? } }
+    for (id, _, _) in PRINCIPALS {
+        if find_principal(id)? is .None || find_credential(id)? is .None { fail conflict("incomplete_seed_graph") }
+    }
+    for i in 0..keys.len() { check_principal(PRINCIPALS[i], keys[i])? }
+    for r in routes {
+        check_route(r)?
+        check_grant(route_grant(r), "grants")?
+    }
+    for (id, _, _) in ADMIN {
+        let row = find_resource(CONTROL, id)? ?? fail conflict("incomplete_seed_graph")
+        demand(row.status == "active", "resources.status")?
+        demand(row.model_alias_id is .None, "resources.model_alias_id")?
+        demand(row.concrete_model is .None, "resources.concrete_model")?
+    }
+    for g in admin_grants() { check_grant(g, "grants")? }
+}
+
+priv fn demand(holds: bool, what: str) fails { Stopped } { if !holds { fail conflict(what) } }
+
+priv fn check_principal(want: (str, str, str), key: str) needs { sql.Db, sre.Runtime } fails { Stopped, sql.Error } {
+    let (id, kind, name) = want
+    let p = find_principal(id)? ?? fail conflict("incomplete_seed_graph")
+    demand(p.kind == kind, "principals.kind")?
+    demand(p.display_name == name, "principals.display_name")?
+    demand(p.status == "active", "principals.status")?
+    demand(p.created_at == SEED_TIME, "principals.created_at")?
+    demand(p.updated_at == SEED_TIME, "principals.updated_at")?
+    let c = find_credential(id)? ?? fail conflict("incomplete_seed_graph")
+    demand(c.principal_id == id, "credentials.principal_id")?
+    demand(c.prefix == key[0..8], "credentials.prefix")?
+    demand(c.status == "active", "credentials.status")?
+    demand(c.created_at == SEED_TIME, "credentials.created_at")?
+    demand(c.expires_at is .None, "credentials.expires_at")?
+    demand(c.revoked_at is .None, "credentials.revoked_at")?
+    demand(sre.Runtime.scrypt_matches(key, c.key_hash), "credentials.key_material")?
+}
+
+priv fn check_route(r: Route) needs { sql.Db } fails { Stopped, sql.Error } {
+    let row = find_resource("llm_model", r.alias)? ?? fail conflict("incomplete_seed_graph")
+    demand(row.status == "active", "resources.status")?
+    for (field, stored, wanted) in [
+        ("model_alias_id", row.model_alias_id.clone(), r.alias.clone()),
+        ("alias", row.alias.clone(), r.alias.clone()),
+        ("concrete_model", row.concrete_model.clone(), r.model.clone()),
+        ("router", row.router.clone(), "openrouter"),
+        ("inference_provider", row.inference_provider.clone(), r.provider.clone()),
+        ("owner_id", row.owner_id.clone(), r.alias.clone()),
+        ("source", row.source.clone(), "model_alias"),
+        ("source_ref", row.source_ref.clone(), r.alias.clone()),
+        ("visibility", row.visibility.clone(), "private"),
+    ] { demand((stored ?? "") == wanted, "resources.$field")? }
+}
+
+/// A seed grant as it must be. The seed is a reset to zero: a revoked one is restored, never a
+/// failure. An administrative grant's resource is not checked, as its id already names it.
+priv fn check_grant(g: Grant, entity: str)
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Stopped, sql.Error } {
+    let row = find_grant(g.id)? ?? fail conflict("incomplete_seed_graph")
+    demand(row.principal_id == g.principal, "$entity.principal_id")?
+    demand(row.action == g.action, "$entity.action")?
+    demand(row.resource_type == g.resource_type, "$entity.resource_type")?
+    demand(row.resource_id == g.resource || g.resource_type == CONTROL, "$entity.resource_id")?
+    demand(row.effect == "allow", "$entity.effect")?
+    demand(row.created_at == SEED_TIME, "$entity.created_at")?
+    if row.status == "revoked" { restore(row)? }
+}
+
+/// Grants a revoked seed grant again under a new id; the revoked row stays as history. Nothing
+/// happens while the same authority is active under any id. The restore is audited as a
+/// `grants.create` without identity: the seed is no principal.
+priv fn restore(g: GrantRow) needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    let active = sql"SELECT count(*) FROM grants WHERE status = 'active' AND principal_id = ${g.principal_id} AND action = ${g.action} AND resource_type = ${g.resource_type} AND resource_id = ${g.resource_id}".scalar<i64>()?
+    if active > 0 { return }
+    let attempt: u64 = 1
+    let id = restored_id(g.grant_id, attempt)
+    while find_grant(id)? is .Some(_) {
+        attempt += 1
+        id = restored_id(g.grant_id, attempt)
+    }
+    let now = sre.time.now()
+    insert_grant(Grant { id: id.clone(), principal: g.principal_id.clone(), action: g.action.clone(), resource_type: g.resource_type.clone(), resource: g.resource_id.clone() }, now)?
+    sre.gate.append(sre.gate.Event {
+        event_id: sre.gate.new_id()?,
+        occurred_at: now,
+        operation: "grants.create",
+        action: "admin.write",
+        stage: "audit",
+        outcome: "success",
+        reason: .None,
+        status: 201,
+        latency_ms: 0,
+        correlation: sre.gate.correlation(sre.gate.new_id()?, []),
+    })?
+    say("seed reset: grant ${g.grant_id} was revoked; restored as $id")
+}
+
+/// The restored id keeps within the 64 characters a grant id may have.
+priv fn restored_id(id: str, attempt: u64) -> str {
+    let suffix = "-restored-$attempt"
+    "${id[0..std.num.min(id.len(), 64 - suffix.len())]}$suffix"
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$line\n") catch { _ => std.sys.Stdio.eprintln(line) }
+}
+
+/// The fields routing is compared by, as stored; `None` for an alias that is not there.
+priv fn routing_of(alias: str) -> Option<Vec<(str, str)>> needs { sql.Db } fails { sql.Error } {
+    let row = find_resource("llm_model", alias)? ?? return .None
+    .Some([
+        ("status", row.status.clone()),
+        ("model_alias_id", row.model_alias_id ?? "None"),
+        ("alias", row.alias ?? "None"),
+        ("concrete_model", row.concrete_model ?? "None"),
+        ("router", row.router ?? "None"),
+        ("inference_provider", row.inference_provider ?? "None"),
+    ])
+}
+
+priv fn by_alias(routes: Vec<Route>) -> Vec<Route> {
+    let out = routes.clone()
+    out.sort_by { a, b => a.alias.cmp(b.alias) }
+    out
+}
+
+/// One digest of the stored routing, so a reconcile applies only to what the check reported.
+priv fn routing_digest(routes: Vec<Route>) -> str needs { sql.Db } fails { sql.Error } {
+    let parts: Vec<str> = []
+    for r in by_alias(routes) {
+        parts.push(r.alias.clone())
+        match routing_of(r.alias)? {
+            .Some(fields) => for (_, value) in fields { parts.push(value.clone()) }
+            .None => for _i in 0..6u64 { parts.push("<missing>") }
+        }
+    }
+    sre.json.sha256_text(std.text.join(parts, "\0"))
+}
+
+/// The aliases that differ from the configured routing, as `alias=field,field;...`; empty when
+/// none does. It names fields only: configured and stored values stay private.
+priv fn routing_drift(routes: Vec<Route>) -> str needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for r in by_alias(routes) {
+        let stored = routing_of(r.alias)?
+        let .Some(fields) = stored else {
+            out.push("${r.alias}=missing")
+            continue
+        }
+        let wanted = ["active", r.alias.clone(), r.alias.clone(), r.model.clone(), "openrouter", r.provider.clone()]
+        let different: Vec<str> = []
+        for i in 0..fields.len() { if fields[i].1 != wanted[i] { different.push(fields[i].0.clone()) } }
+        if different.len() > 0 { out.push("${r.alias}=${std.text.join(different, ",")}") }
+    }
+    std.text.join(out, ";")
+}
+
+test "a restored id keeps within 64 characters" {
+    assert restored_id("grant-a", 1) == "grant-a-restored-1"
+    let long = restored_id("grant-admin-human-admin-write-consumption-limits-and-some-more-text", 12)
+    assert long.len() == 64 && long.ends_with("-restored-12")
+}
+
+test "the administrator has fourteen grants" {
+    assert admin_grants().len() == 14
+    assert admin_grants()[5].id == "grant-admin-human-admin-write-model-aliases"
+    assert SEED_TIME.iso() == "2026-08-22T00:00:00Z"
+}

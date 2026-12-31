@@ -1,0 +1,144 @@
+/// MCP tools for the principals that hold their grants: what there is, and one call at a time.
+namespace sre.mcp
+
+pub const SERVER_ID: str = "grafana-mcp"
+priv const CONTRACT_VERSION: str = "1.0.0"
+
+/// The owner's record of the server. The catalog's copy is never read for this.
+@derive(sql.Row)
+priv struct Server { server_id: str, owner_id: str, contract_version: str, status: str, display_name: str, visibility: str, description: str, tags: str }
+@derive(sql.Row)
+priv struct Tool { tool_id: str, server_id: str, owner_id: str, contract_version: str, status: str, upstream_name: str, display_name: str, visibility: str, description: str, tags: str }
+
+pub fn refusals() -> sre.gate.Refusals {
+    sre.gate.Refusals {
+        denied: sre.gate.refusal(403, "resource_unavailable", "Resource unavailable."),
+        unauthenticated: sre.gate.unauthenticated(),
+        audit_unavailable: sre.gate.audit_unavailable(),
+    }
+}
+
+pub fn invalid() -> sre.gate.Refused {
+    sre.gate.refusal(422, "contract_validation_failed", "Contract validation failed.").at("validation").stop()
+}
+
+/// Up to 16 tags of `[a-z0-9][a-z0-9._-]*`, up to 50 long; a record with any other is not usable.
+priv fn tags_of(text: str) -> Option<std.json.Value> {
+    let .Some(tree) = sre.json.parse(text) else { return .None }
+    let .List(items) = tree else { return .None }
+    if items.len() > 16 { return .None }
+    for i in 0..items.len() {
+        let .Str(tag) = items.get(i) else { return .None }
+        let sound = tag.len() >= 1 && tag.len() <= 50 && tag.byte(0) != '.' && tag.byte(0) != '_' && tag.byte(0) != '-'
+            && sre.vocabulary.all(tag, { c => (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' })
+        if !sound { return .None }
+    }
+    .Some(tree.clone())
+}
+
+/// The active server, or `None` for one that is missing, inactive or out of its contract.
+priv fn active_server() -> Option<Server> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT server_id, owner_id, contract_version, status, display_name, visibility, description, tags FROM mcp_servers WHERE server_id = $SERVER_ID".query_opt<Server>()?
+    match row {
+        .Some(s) if s.status == "active" && s.contract_version == CONTRACT_VERSION && sre.vocabulary.is_identifier(s.owner_id) && !s.display_name.is_empty() && tags_of(s.tags) is .Some(_) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+/// An active tool of `server` under its own name, or `None`.
+priv fn active_tool(server: Server, tool_id: str) -> Option<Tool> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT tool_id, server_id, owner_id, contract_version, status, upstream_name, display_name, visibility, description, tags FROM mcp_tools WHERE tool_id = $tool_id".query_opt<Tool>()?
+    match row {
+        .Some(t) if t.status == "active" && t.contract_version == CONTRACT_VERSION && t.server_id == server.server_id && t.owner_id == server.owner_id && t.upstream_name == t.tool_id => {
+            // One malformed record makes the whole contract unreadable.
+            if t.display_name.is_empty() || tags_of(t.tags) is .None { fail sql.Error.Decode }
+            .Some(t.clone())
+        }
+        _ => .None
+    }
+}
+
+/// The server and the tools this caller may invoke.
+pub fn discover(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    if req.query().len() > 0 { fail invalid() }
+    let admitted = c.admit(req, sre.gate.scope("mcp.discovery", "mcp_server", SERVER_ID), refusals())?
+    let visible: Vec<str> = []
+    for tool_id in TOOL_IDS {
+        // The credential is read again for each tool: a revocation during the request applies.
+        let caller = sre.gate.authenticate(sre.gate.bearer_key(req) ?? "")? ?? fail sre.gate.unauthenticated().stop()
+        if caller.principal.principal_id != admitted.caller.principal.principal_id { fail refusals().denied.stop() }
+        if sre.gate.evaluate(caller.principal, sre.gate.scope("mcp.invoke", "mcp_tool", tool_id))?.allowed() { visible.push(tool_id.clone()) }
+    }
+    // An owner record that cannot be read answers like one that is not active.
+    let found: Option<(Server, Vec<Tool>)> = try {
+        match active_server()? {
+            .Some(server) => {
+                let tools: Vec<Tool> = []
+                for tool_id in visible { if active_tool(server, tool_id)? is .Some(tool) { tools.push(tool.clone()) } }
+                .Some((server, tools))
+            }
+            .None => .None
+        }
+    } catch { _ => .None }
+    let (server, tools) = found ?? fail refusals().denied.stop()
+    let shown = described("mcp_server", server.display_name, server.description, server.visibility, server.tags)
+    shown.push("server_id", .Str(server.server_id.clone()))
+    let listed: Vec<std.json.Value> = []
+    for tool in tools {
+        let t = described("mcp_tool", tool.display_name, tool.description, tool.visibility, tool.tags)
+        t.push("tool_id", .Str(tool.tool_id.clone()))
+        t.push("server_id", .Str(tool.server_id.clone()))
+        t.push("action", .Str("mcp.invoke"))
+        t.push("input_schema", input_schema(tool.tool_id))
+        listed.push(t.finish())
+    }
+    let o = std.json.object()
+    o.push("request_id", .Str(c.request_id.clone()))
+    o.push("contract_version", .Str(CONTRACT_VERSION))
+    o.push("server", shown.finish())
+    o.push("tools", sre.json.tree(listed))
+    sre.wire.json(200, o.finish())
+}
+
+priv fn described(resource_type: str, name: str, description: str, visibility: str, tags: str) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    o.push("resource_type", .Str(resource_type.clone()))
+    o.push("display_name", .Str(name.clone()))
+    o.push("description", .Str(description.clone()))
+    o.push("visibility", .Str(visibility.clone()))
+    o.push("tags", tags_of(tags) ?? std.json.Value.Null)
+    o
+}
+
+/// Calls one tool. The input is checked before the caller, so an unknown tool reads as invalid.
+/// `quiet` is set when the answer is not to be audited.
+pub fn invoke(mut c: sre.gate.Call, req: http.Request, mut quiet: bool) -> http.Response
+    needs { sql.Db, http.Client, sre.Runtime, Session, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sre.gate.Refused, sql.Error } {
+    let tool_id = sre.wire.param(req, 0)
+    let raw = sre.json.parse(req.body_bytes()) ?? fail invalid()
+    let arguments = upstream_arguments(tool_id, raw) catch { _ => fail invalid() }
+    let _ = c.admit(req, sre.gate.scope("mcp.invoke", "mcp_tool", tool_id), refusals())?
+    let tool: Option<Tool> = try {
+        match active_server()? {
+            .Some(server) => active_tool(server, tool_id)?
+            .None => .None
+        }
+    } catch { _ => .None }
+    let upstream = match tool {
+        .Some(t) => t.upstream_name.clone()
+        .None => {
+            quiet = true
+            fail refusals().denied.stop()
+        }
+    }
+    let result = try { published(tool_id, call_tool(upstream, arguments)?)? } catch {
+        CallFailure.TimedOut => fail sre.gate.refusal(504, "upstream_timeout", "Upstream timeout.").retry().at("upstream").stop()
+        CallFailure.Unavailable => fail sre.gate.refusal(503, "upstream_unavailable", "Upstream unavailable.").retry().at("upstream").stop()
+        CallFailure.Invalid(reason) => {
+            std.sys.Stdio.eprintln("mcp_upstream_invalid request_id=${c.request_id} reason=$reason")
+            fail sre.gate.refusal(502, "upstream_invalid", "Upstream invalid.").at("upstream").stop()
+        }
+    }
+    sre.wire.json(200, result).with_header("X-Request-ID", c.request_id)
+}

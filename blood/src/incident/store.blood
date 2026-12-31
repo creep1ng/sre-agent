@@ -1,0 +1,351 @@
+/// The authoritative incident store. Every function runs on the `sql.Db` it is given, so the
+/// caller owns the transaction.
+namespace sre.incident
+
+/// Why the runtime or the store refused a command. Nothing was written.
+@derive(Eq, Show)
+pub enum Rejection {
+    IncidentNotFound
+    RunNotFound
+    InvalidTransition
+    Precondition
+    MissingVersion
+    ApprovalRequired
+    /// An expected version no longer matches.
+    Stale
+    /// A command id was reused with different input.
+    KeyConflict
+}
+
+/// A command the runtime or the store refused.
+@derive(Eq, Show)
+pub struct Rejected { pub why: Rejection }
+
+@derive(sql.Row)
+pub struct Incident {
+    pub incident_id: str
+    pub state: Json
+    pub version: i64
+    pub created_at: sre.time.Ts
+    pub updated_at: sre.time.Ts
+}
+
+@derive(sql.Row)
+pub struct Run {
+    pub run_id: str
+    pub incident_id: str
+    pub state: Json
+    pub version: i64
+    pub created_at: sre.time.Ts
+    pub updated_at: sre.time.Ts
+}
+
+@derive(sql.Row)
+pub struct Event {
+    pub event_id: str
+    pub incident_id: str
+    pub run_id: str
+    pub turn_id: Option<str>
+    pub sequence: i64
+    pub kind: str
+    pub payload: Json
+    pub occurred_at: sre.time.Ts
+}
+
+@derive(sql.Row)
+pub struct Snapshot {
+    pub snapshot_id: str
+    pub incident_id: str
+    pub run_id: str
+    pub version: i64
+    pub event_sequence: i64
+    pub incident_state: Json
+    pub run_state: Json
+    pub created_at: sre.time.Ts
+}
+
+/// One turn of a run: what it sent to the model and what came back.
+@derive(sql.Row)
+pub struct Turn {
+    pub turn_id: str
+    pub incident_id: str
+    pub run_id: str
+    pub task_id: Option<str>
+    pub sequence: i64
+    pub content: Json
+    pub occurred_at: sre.time.Ts
+}
+
+/// A `jsonb` column.
+pub struct Json { pub value: std.json.Value }
+
+impl sql.FromVal for Json {
+    fn from_val(v: sql.Val) -> Json fails { sql.Error } {
+        let .Some(s) = v.as_str() else { fail sql.Error.Decode }
+        Json { value: sre.json.parse(s.to_owned()) ?? fail sql.Error.Decode }
+    }
+}
+
+pub struct EventDraft {
+    pub event_id: str
+    pub kind: str
+    pub payload: std.json.Value
+    pub occurred_at: sre.time.Ts
+    pub turn_id: Option<str> = .None
+}
+
+pub struct DecisionDraft {
+    pub decision_id: str
+    pub document: std.json.Value
+    pub decided_at: sre.time.Ts
+    pub turn_id: Option<str> = .None
+}
+
+/// What a committed transition answers, now or on a replay.
+pub struct Outcome {
+    pub incident_id: str
+    pub incident_state: std.json.Value
+    pub incident_version: i64
+    pub run: Run
+    pub last_sequence: i64
+    pub replayed: bool = false
+}
+
+pub fn get_incident(id: str) -> Option<Incident> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM incident.incidents WHERE incident_id = $id".query_opt<Incident>()?
+}
+
+pub fn get_run(run_id: str, incident_id: str) -> Option<Run> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM incident.runs WHERE run_id = $run_id AND incident_id = $incident_id".query_opt<Run>()?
+}
+
+pub fn list_run_ids(incident_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    list_runs(incident_id)?.map({ r => r.run_id.clone() })
+}
+
+/// The runs of an incident, oldest first.
+pub fn list_runs(incident_id: str) -> Vec<Run> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM incident.runs WHERE incident_id = $incident_id ORDER BY created_at, run_id".query_as<Run>()?
+}
+
+pub fn events_after(run_id: str, sequence: i64, limit: i64 = 1000) -> Vec<Event> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM incident.run_events WHERE run_id = $run_id AND sequence > $sequence ORDER BY sequence, event_id LIMIT $limit".query_as<Event>()?
+}
+
+/// Every event of an incident, by run then sequence.
+pub fn incident_events(incident_id: str) -> Vec<Event> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT e.* FROM incident.run_events e JOIN incident.runs r ON r.run_id = e.run_id WHERE e.incident_id = $incident_id ORDER BY r.created_at, r.run_id, e.sequence".query_as<Event>()?
+}
+
+pub fn latest_snapshot(run_id: str) -> Option<Snapshot> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM incident.snapshots WHERE run_id = $run_id ORDER BY event_sequence DESC, version DESC, snapshot_id DESC LIMIT 1".query_opt<Snapshot>()?
+}
+
+pub fn stored_decision(id: str) -> Option<std.json.Value> needs { sql.Db } fails { sql.Error } {
+    match sql"SELECT document FROM incident.decisions WHERE decision_id = $id".scalar_opt<Json>()? {
+        .Some(j) => .Some(j.value.clone())
+        .None => .None
+    }
+}
+
+pub fn list_turns(run_id: str) -> Vec<Turn> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM incident.text_context WHERE run_id = $run_id ORDER BY sequence, turn_id".query_as<Turn>()?
+}
+
+pub fn add_incident(id: str, state: std.json.Value, now: sre.time.Ts) needs { sql.Db } fails { sql.Error } {
+    let document = std.json.encode(state)
+    let _ = sql"INSERT INTO incident.incidents (incident_id, state, version, created_at, updated_at) VALUES ($id, $document, 0, $now, $now)".exec()?
+}
+
+pub fn add_run(run_id: str, incident_id: str, state: std.json.Value, now: sre.time.Ts) -> Run needs { sql.Db } fails { sql.Error } {
+    let document = std.json.encode(state)
+    sql"INSERT INTO incident.runs (run_id, incident_id, state, version, created_at, updated_at) VALUES ($run_id, $incident_id, $document, 0, $now, $now) RETURNING *".returning_one<Run>()?
+}
+
+/// Serializes validation and commit for one idempotency key.
+pub fn lock_command(incident_id: str, command_id: str) needs { sql.Db } fails { sql.Error } {
+    let key = "$incident_id:$command_id"
+    let _ = sql"SELECT 1 FROM pg_advisory_xact_lock(hashtextextended($key, 146))".query_as<One>()?
+}
+
+pub fn lock_run_sequence(run_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"SELECT 1 AS one FROM pg_advisory_xact_lock(hashtextextended($run_id, 146))".query_as<One>()?
+}
+
+@derive(sql.Row)
+priv struct One {}
+
+@derive(sql.Row)
+priv struct Commit { payload_sha256: str, result: Json }
+
+/// The stored outcome of a command already applied; the same id with another payload conflicts.
+pub fn committed(incident_id: str, command_id: str, payload_sha256: str) -> Option<Outcome>
+    needs { sql.Db } fails { sql.Error, Rejected } {
+    let row = sql"SELECT payload_sha256, result FROM incident.transition_commits WHERE incident_id = $incident_id AND command_id = $command_id".query_opt<Commit>()?
+    let .Some(c) = row else { return .None }
+    if c.payload_sha256 != payload_sha256 { fail Rejected { why: .KeyConflict } }
+    .Some(decode_outcome(c.result.value) ?? fail sql.Error.Decode)
+}
+
+priv fn instant(v: std.json.Value, key: str) -> Option<sre.time.Ts> { (try sre.time.parse(sre.doc.str_at(v, key) ?? "")).ok() }
+
+priv fn decode_outcome(d: std.json.Value) -> Option<Outcome> {
+    let incident = sre.doc.object_at(d, "incident")
+    let run = sre.doc.object_at(d, "run")
+    let last: i64 = -1
+    for e in sre.doc.items_at(d, "events") { last = std.num.max(last, sre.doc.int_at(e, "sequence") ?? -1) }
+    .Some(Outcome {
+        incident_id: sre.doc.str_at(incident, "incident_id")?,
+        incident_state: sre.doc.object_at(incident, "state"),
+        incident_version: sre.doc.int_at(incident, "version")?,
+        run: Run {
+            run_id: sre.doc.str_at(run, "run_id")?,
+            incident_id: sre.doc.str_at(run, "incident_id")?,
+            state: Json { value: sre.doc.object_at(run, "state") },
+            version: sre.doc.int_at(run, "version")?,
+            created_at: instant(run, "created_at")?,
+            updated_at: instant(run, "updated_at")?,
+        },
+        last_sequence: last,
+        replayed: true,
+    })
+}
+
+/// Locks an incident and one of its runs, and gives the incident's version.
+pub fn lock_incident_run(incident_id: str, run_id: str) -> i64 needs { sql.Db } fails { sql.Error, Rejected } {
+    let version = sql"SELECT version FROM incident.incidents WHERE incident_id = $incident_id FOR UPDATE".scalar_opt<i64>()?
+    let run = sql"SELECT version FROM incident.runs WHERE run_id = $run_id AND incident_id = $incident_id FOR UPDATE".scalar_opt<i64>()?
+    if run is .None { fail Rejected { why: .Stale } }
+    version ?? fail Rejected { why: .Stale }
+}
+
+pub fn insert_decision(incident_id: str, run_id: str, d: DecisionDraft) needs { sql.Db } fails { sql.Error } {
+    let document = std.json.encode(d.document)
+    let _ = sql"INSERT INTO incident.decisions (decision_id, incident_id, run_id, turn_id, document, decided_at) VALUES (${d.decision_id}, $incident_id, $run_id, ${d.turn_id}, $document, ${d.decided_at})".exec()?
+}
+
+/// Appends events after the run's last one. The caller holds the run's sequence lock.
+pub fn insert_events(incident_id: str, run_id: str, drafts: [EventDraft]) -> Vec<Event>
+    needs { sql.Db } fails { sql.Error } {
+    let next = sql"SELECT COALESCE(MAX(sequence), -1) + 1 FROM incident.run_events WHERE run_id = $run_id".scalar<i64>()?
+    let stored: Vec<Event> = []
+    for e in drafts {
+        let payload = std.json.encode(e.payload)
+        stored.push(sql"INSERT INTO incident.run_events (event_id, incident_id, run_id, turn_id, sequence, kind, payload, occurred_at) VALUES (${e.event_id}, $incident_id, $run_id, ${e.turn_id}, $next, ${e.kind}, $payload, ${e.occurred_at}) RETURNING *".returning_one<Event>()?)
+        next += 1
+    }
+    stored
+}
+
+/// Events a run records without moving: no transition and no new version. Each names the
+/// decision it came from.
+pub fn record_events(incident_id: str, run_id: str, d: DecisionDraft, drafts: [EventDraft])
+    needs { sql.Db } fails { sql.Error, Rejected } {
+    lock_run_sequence(run_id)?
+    let _ = lock_incident_run(incident_id, run_id)?
+    insert_decision(incident_id, run_id, d)?
+    let named: Vec<EventDraft> = []
+    let last = d.decided_at
+    for e in drafts {
+        let copy = e.clone()
+        if !sre.doc.has(copy.payload, "decision_id") { sre.doc.set(mut copy.payload, "decision_id", .Str(d.decision_id.clone())) }
+        last = std.num.max(last, copy.occurred_at)
+        named.push(copy)
+    }
+    let _ = insert_events(incident_id, run_id, named)?
+    let _ = sql"UPDATE incident.runs SET updated_at = $last WHERE run_id = $run_id".exec()?
+}
+
+/// Ends or blocks a run without a transition: only these four fields, and no new version.
+pub fn patch_run(incident_id: str, run_id: str, patch: std.json.Value) needs { sql.Db } fails { sql.Error } {
+    let document = std.json.encode(patch)
+    let _ = sql"UPDATE incident.runs SET state = state || $document::jsonb WHERE run_id = $run_id AND incident_id = $incident_id".exec()?
+}
+
+pub fn insert_turn(t: Turn) needs { sql.Db } fails { sql.Error } {
+    // jsonb cannot hold U+0000: such text keeps U+FFFD in its place.
+    let content = std.json.encode(t.content.value).replace("\\u0000", "\u{fffd}")
+    let _ = sql"INSERT INTO incident.text_context (turn_id, incident_id, run_id, task_id, sequence, content, occurred_at) VALUES (${t.turn_id}, ${t.incident_id}, ${t.run_id}, ${t.task_id}, ${t.sequence}, $content, ${t.occurred_at})".exec()?
+}
+
+/// A transition ready to commit.
+pub struct Commitment {
+    pub command_id: str
+    pub payload_sha256: str
+    pub incident: Incident
+    pub run: Run
+    pub incident_state: std.json.Value
+    pub run_state: std.json.Value
+    pub decision: DecisionDraft
+    pub events: Vec<EventDraft>
+    pub snapshot_id: Option<str>
+    pub turns: Vec<Turn> = []
+}
+
+/// Writes the new states, the decision, the events, the snapshot and the command's result, all
+/// guarded by the versions the transition was decided on.
+pub fn commit_transition(c: Commitment) -> Outcome needs { sql.Db, std.sys.Random } fails { sql.Error, Rejected } {
+    let incident_id = c.incident.incident_id.clone()
+    let run_id = c.run.run_id.clone()
+    let now = c.decision.decided_at
+    lock_run_sequence(run_id)?
+    let incident_document = std.json.encode(c.incident_state)
+    let run_document = std.json.encode(c.run_state)
+    let moved = sql"UPDATE incident.incidents SET state = $incident_document, version = version + 1, updated_at = $now WHERE incident_id = $incident_id AND version = ${c.incident.version} RETURNING *".returning_opt<Incident>()?
+    let ran = sql"UPDATE incident.runs SET state = $run_document, version = version + 1, updated_at = $now WHERE run_id = $run_id AND incident_id = $incident_id AND version = ${c.run.version} RETURNING *".returning_opt<Run>()?
+    let .Some(incident) = moved else { fail Rejected { why: .Stale } }
+    let .Some(run) = ran else { fail Rejected { why: .Stale } }
+    insert_decision(incident_id, run_id, c.decision)?
+    let stored = insert_events(incident_id, run_id, c.events)?
+    for t in c.turns { insert_turn(t)? }
+    let last = stored[stored.len() - 1].sequence
+    let snapshot: std.json.Value = .Null
+    if c.snapshot_id is .Some(id) {
+        let _ = sql"INSERT INTO incident.snapshots (snapshot_id, incident_id, run_id, version, event_sequence, incident_state, run_state, created_at) VALUES ($id, $incident_id, $run_id, ${run.version}, $last, $incident_document, $run_document, $now)".exec()?
+        snapshot = sre.doc.object([
+            ("snapshot_id", sre.doc.text(id)), ("incident_id", sre.doc.text(incident_id)), ("run_id", sre.doc.text(run_id)),
+            ("version", sre.doc.int(run.version)), ("event_sequence", sre.doc.int(last)),
+            ("incident_state", c.incident_state.clone()), ("run_state", c.run_state.clone()),
+            ("created_at", sre.doc.text(now.isoformat())),
+        ])
+    }
+    let result = std.json.encode(sre.doc.object([
+        ("incident", record_document("incident_id", incident_id, .None, incident.state, incident.version, incident.created_at, incident.updated_at)),
+        ("run", record_document("run_id", run_id, .Some(incident_id.clone()), run.state, run.version, run.created_at, run.updated_at)),
+        ("events", sre.doc.list(stored.map({ e => event_document(e) }))),
+        ("snapshot", snapshot),
+    ]))
+    let _ = sql"INSERT INTO incident.transition_commits (incident_id, command_id, payload_sha256, result, committed_at) VALUES ($incident_id, ${c.command_id}, ${c.payload_sha256}, $result, $now)".exec()?
+    let approval = sre.doc.object_at(c.decision.document, "approval")
+    if sre.doc.str_at(c.decision.document, "transition_id") == .Some("close_incident") && sre.doc.has(approval, "postmortem_id") {
+        // The closed incident enters memory with its close, or neither commits.
+        remember(c.incident_state, approval, stored[0].event_id, now)?
+    }
+    Outcome { incident_id, incident_state: incident.state.value.clone(), incident_version: incident.version, run, last_sequence: last }
+}
+
+priv fn record_document(id_name: str, id: str, owner: Option<str>, state: Json, version: i64, created: sre.time.Ts, updated: sre.time.Ts) -> std.json.Value {
+    let o = std.json.object()
+    o.push(id_name, .Str(id.clone()))
+    if owner is .Some(incident_id) { o.push("incident_id", .Str(incident_id.clone())) }
+    o.push("state", state.value)
+    o.push("version", sre.doc.int(version))
+    o.push("created_at", sre.doc.text(created.isoformat()))
+    o.push("updated_at", sre.doc.text(updated.isoformat()))
+    o.finish()
+}
+
+priv fn event_document(e: Event) -> std.json.Value {
+    sre.doc.object([
+        ("event_id", sre.doc.text(e.event_id)), ("incident_id", sre.doc.text(e.incident_id)), ("run_id", sre.doc.text(e.run_id)),
+        ("sequence", sre.doc.int(e.sequence)), ("kind", sre.doc.text(e.kind)), ("payload", e.payload.value.clone()),
+        ("occurred_at", sre.doc.text(e.occurred_at.isoformat())), ("turn_id", sre.doc.opt(e.turn_id)),
+    ])
+}
+
+/// Adds what an investigation found without a transition: a new incident version, same state.
+pub fn patch_incident(incident_id: str, version: i64, patch: std.json.Value, now: sre.time.Ts) needs { sql.Db } fails { sql.Error, Rejected } {
+    let document = std.json.encode(patch)
+    let done = sql"UPDATE incident.incidents SET state = state || $document::jsonb, version = version + 1, updated_at = $now WHERE incident_id = $incident_id AND version = $version".exec()?
+    if done != 1 { fail Rejected { why: .Stale } }
+}

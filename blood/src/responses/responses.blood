@@ -1,0 +1,193 @@
+/// `POST /v1/responses`: one text prompt to the model an alias names, within the consumption
+/// limits, with evidence of who answered and what it cost.
+namespace sre.responses
+
+/// The closed request body.
+pub struct Prompt {
+    pub model: str
+    pub input: str
+    /// The incident, run and task the caller names, as given.
+    pub ids: Vec<(str, str)>
+}
+
+@derive(sql.Row)
+pub struct Assignment { pub alias: str, pub concrete_model: str, pub router: str, pub inference_provider: str }
+
+/// What the use case learned, for the audit of how it ended.
+pub struct Evidence {
+    pub reason: Option<str> = .None
+    pub policy_version: Option<i64> = .None
+    pub assignment: Option<Assignment> = .None
+    pub consumption: Option<Consumption> = .None
+    /// Whether the provider was called; the attribution of the request is then kept.
+    pub invoked: bool = false
+    pub credit: Option<Credit> = .None
+}
+
+@derive(std.Json)
+priv struct OutputText { type: str, text: str }
+@derive(std.Json)
+priv struct Message { type: str, role: str, content: Vec<OutputText> }
+@derive(std.Json)
+priv struct Metadata { requested_model_alias: str, router: str, inference_provider: str, consumption: Consumption }
+@derive(std.Json)
+priv struct Completed {
+    id: str
+    object: str
+    status: str
+    model: str
+    output: Vec<Message>
+    request_id: str
+    metadata: Metadata
+}
+
+/// A provider 503 is retried once, after this long, if it came within the second bound.
+priv const RETRY_DELAY_MS: u64 = 1_000
+priv const RETRY_WITHIN_MS: u64 = 5_000
+priv const MAX_PROVIDER_TOKENS: i64 = 2_147_483_647
+
+pub fn invalid() -> sre.gate.Refused {
+    sre.gate.refusal(422, "contract_validation_failed", "Request validation failed.").at("validation").stop()
+}
+
+/// The body as the contract closes it.
+pub fn prompt(req: http.Request) -> Prompt fails { sre.gate.Refused } {
+    if !is_json(req.header("content-type")) { fail invalid() }
+    let raw = sre.json.parse(req.body_bytes()) ?? fail invalid()
+    try {
+        sre.json.closed(raw, ["model", "input", "incident_id", "run_id", "task_id"])?
+        let p = Prompt { model: sre.json.text(raw, "model")?, input: sre.json.text(raw, "input")?, ids: [] }
+        for name in ["incident", "run", "task"] {
+            if sre.json.member(raw, "${name}_id") is .None { continue }
+            let id = sre.json.text(raw, "${name}_id")?
+            if !sre.vocabulary.is_identifier(id) { fail sre.json.Invalid {} }
+            p.ids.push((name.clone(), id))
+        }
+        if !is_alias(p.model) || !sre.json.sized(p.input, 1, 65_536) { fail sre.json.Invalid {} }
+        p
+    } catch { _ => fail invalid() }
+}
+
+/// A body with no declared type is read as JSON; any other declared type is not.
+priv fn is_json(content_type: Option<str>) -> bool {
+    let .Some(declared) = content_type else { return true }
+    if declared.is_empty() { return true }
+    let kind = std.text.ascii_lower_str(declared.split(";")[0].trim())
+    kind == "application/json" || (kind.starts_with("application/") && kind.ends_with("+json"))
+}
+
+priv fn routing_unavailable(mut e: Evidence) -> sre.gate.Refused {
+    e.reason = .Some("routing_unavailable")
+    sre.gate.refusal(503, "upstream_unavailable", "Upstream provider unavailable.").retry().at("routing").stop()
+}
+
+/// The routing of an active alias.
+priv fn assignment(alias: str) -> Option<Assignment> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT alias, concrete_model, router, inference_provider FROM resources WHERE resource_type = 'llm_model' AND resource_id = $alias AND status = 'active'".query_opt<Assignment>()?
+    if row is .Some(a) && (!is_model(a.concrete_model) || !is_alias(a.alias) || !sre.json.sized(a.inference_provider, 1, 100)) { fail sql.Error.Decode }
+    row
+}
+
+/// Answers an authorized prompt.
+pub fn respond(mut c: sre.gate.Call, mut e: Evidence, p: Prompt) -> http.Response
+    needs { sql.Db, http.Client, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sre.gate.Refused, sql.Error } {
+    let found = assignment(p.model) catch { _ => fail sre.gate.audit_unavailable().stop() }
+    let route = found ?? fail routing_unavailable(mut e)
+    let incident: Option<str> = .None
+    for id in p.ids { if id.0 == "incident" { incident = .Some(id.1.clone()) } }
+    // The catalog prices the routed model; the alias is only our own name for it.
+    let wanted = Request {
+        request_id: c.request_id.clone(),
+        incident_id: incident,
+        model: route.concrete_model.clone(),
+        provider: route.inference_provider.clone(),
+        input: p.input.clone(),
+    }
+    let admitted = reserve(wanted) catch {
+        NotAdmitted { policy_version, reason, retryable } => {
+            e.policy_version = policy_version
+            e.reason = .Some(reason.clone())
+            fail not_admitted(reason, retryable)
+        }
+        other => fail other
+    }
+    e.policy_version = .Some(admitted.policy_version)
+    // Stored routing can outlive the rules for a provider's name.
+    if !is_provider(route.inference_provider) || (admitted.max_output_tokens ?? 1) > MAX_PROVIDER_TOKENS {
+        fail routing_unavailable(mut e)
+    }
+    e.assignment = .Some(route.clone())
+    e.invoked = true
+    let ask = Ask {
+        input: p.input.clone(),
+        model: route.concrete_model.clone(),
+        provider: route.inference_provider.clone(),
+        max_output_tokens: admitted.max_output_tokens,
+    }
+    let answer = ask_with_retry(ask) catch {
+        ProviderFailure { kind, consumption, retry_after, credit, .. } => {
+            settle(admitted.reservation_id, consumption)
+            e.consumption = .Some(consumption.clone())
+            e.credit = credit.clone()
+            fail provider_refusal(mut e, kind, retry_after)
+        }
+    }
+    settle(admitted.reservation_id, answer.consumption)
+    e.consumption = .Some(answer.consumption.clone())
+    e.credit = .Some(answer.credit.clone())
+    let id = sre.gate.new_id()?
+    http.Response.json(200, Completed {
+        // Our own id: the provider's never leaves the gateway.
+        id: "resp_${id.replace("-", "")}",
+        object: "response",
+        status: "completed",
+        model: route.concrete_model.clone(),
+        output: [Message { type: "message", role: "assistant", content: [OutputText { type: "output_text", text: answer.text.clone() }] }],
+        request_id: c.request_id.clone(),
+        metadata: Metadata {
+            requested_model_alias: p.model.clone(),
+            router: route.router.clone(),
+            inference_provider: route.inference_provider.clone(),
+            consumption: answer.consumption.clone(),
+        },
+    })
+}
+
+priv fn not_admitted(reason: str, retryable: bool) -> sre.gate.Refused {
+    let why = if retryable { sre.gate.refusal(503, "upstream_unavailable", "Upstream provider unavailable.").retry() }
+        else if reason == "resource_not_found" { sre.gate.refusal(422, "incident_not_found", "Incident not found.") }
+        else { sre.gate.refusal(429, "consumption_limit_exceeded", "Consumption limit exceeded.").retry() }
+    why.at("authorization").stop()
+}
+
+priv fn provider_refusal(mut e: Evidence, kind: FailureKind, retry_after: Option<i64>) -> sre.gate.Refused {
+    let (why, reason) = match kind {
+        .TimedOut => (sre.gate.refusal(504, "upstream_timeout", "Upstream provider timed out.").retry(), "upstream_failed")
+        .Unavailable => (sre.gate.refusal(503, "upstream_unavailable", "Upstream provider unavailable.").retry(), "upstream_unavailable")
+        .EvidenceInvalid => (sre.gate.refusal(502, "provider_evidence_invalid", "Provider response was invalid."), "upstream_invalid")
+        .InvalidResponse => (sre.gate.refusal(502, "upstream_invalid_response", "Provider response was invalid."), "upstream_invalid")
+    }
+    e.reason = .Some(reason)
+    if retry_after is .Some(seconds) { why.retry_after = .Some("$seconds") }
+    why.at("upstream").stop()
+}
+
+/// Retries once only a fast 503 that reports no usage: it carries no output. A timeout, a dropped
+/// connection or another status may follow an accepted request, so those are never retried. Both
+/// attempts together never outlast the provider timeout.
+priv fn ask_with_retry(ask: Ask) -> Answer
+    needs { http.Client, sre.Runtime, std.sys.Clock } fails { ProviderFailure } {
+    let started = std.sys.Clock.now()
+    let first = try ask_provider(ask, 0)
+    match move first {
+        .Ok(answer) => answer
+        .Err(why) => {
+            let spent = (std.sys.Clock.now() - started) / 1_000_000
+            let limit = timeout_ms(sre.Runtime.setting("OPENROUTER_TIMEOUT_SECONDS")) ?? 30_000
+            let retried = why.http_status == .Some(503) && !why.consumption.charged() && spent < RETRY_WITHIN_MS && limit > spent + RETRY_DELAY_MS
+            if !retried { fail why }
+            std.sys.Clock.sleep(std.time.millis(RETRY_DELAY_MS.to_i64()))
+            ask_provider(ask, limit - spent - RETRY_DELAY_MS)?
+        }
+    }
+}

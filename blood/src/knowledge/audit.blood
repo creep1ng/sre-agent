@@ -1,0 +1,36 @@
+/// What the knowledge routes record: the resource a request ended on, and the decision about it.
+namespace sre.knowledge
+
+/// The audit event of a request. `subject` says whether it carries who asked, for what, and what
+/// was decided; without it the event has only the request and its end.
+priv struct Record { operation: str, action: str, stage: str, resource_type: str, resource_id: str, subject: bool }
+
+priv fn append(c: sre.gate.Call, r: Record, end: sre.gate.Ended, reason: Option<str>)
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let e = sre.gate.Event {
+        event_id: sre.gate.new_id()?,
+        occurred_at: sre.time.now(),
+        operation: r.operation.clone(),
+        action: r.action.clone(),
+        stage: r.stage.clone(),
+        outcome: if end.status < 400 { "success" } else { "error" },
+        reason: reason.clone(),
+        status: end.status,
+        retryable: end.status >= 500,
+        latency_ms: end.latency_ms,
+        correlation: sre.gate.correlation(c.request_id, []),
+    }
+    if r.subject && c.caller is .Some(caller) {
+        e.identity = sre.gate.identity_json(caller)
+        e.resource = sre.gate.resource_json(r.resource_type, "${r.resource_type}/${r.resource_id}")
+        if c.decision is .Some(decision) {
+            e.policy_decision = sre.gate.decision_json(decision)
+            if decision is .Deny(cause) {
+                e.outcome = "denied"
+                e.reason = .Some("no_matching_grant")
+                if r.stage == "authorization" && (end.status == 403 || end.status == 404) { e.denial = .Some(cause.name()) }
+            }
+        }
+    }
+    sre.gate.append(e)?
+}

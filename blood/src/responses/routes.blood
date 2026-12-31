@@ -1,0 +1,129 @@
+/// The responses route (id 400), its scope and its audit event.
+namespace sre.responses
+
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add_with_plan(.Post, "/v1/responses", 400, http.BodyPlan.Worker {})?
+}
+
+/// Whether the route exists: it needs a provider key, and an audit key to record its answers.
+pub fn configured(settings: Map<str, str>) -> bool {
+    !(settings.lookup("OPENROUTER_API_KEY") ?? "").is_empty() && !(settings.lookup("AUDIT_HMAC_KEY") ?? "").is_empty()
+}
+
+/// What is wrong with the provider settings. Both keys travel to the base URL, so plain HTTP is
+/// only for a local stand-in that is allowed by name.
+pub fn misconfigured(settings: Map<str, str>) -> Option<str> {
+    if timeout_ms(settings.lookup("OPENROUTER_TIMEOUT_SECONDS")) is .None { return .Some("OPENROUTER_TIMEOUT_SECONDS must be between 0 and 120") }
+    let url = settings.lookup("OPENROUTER_BASE_URL") ?? ""
+    let insecure = settings.lookup("OPENROUTER_ALLOW_INSECURE_BASE_URL") == .Some("1")
+    if url.is_empty() || url.starts_with("https://") || (insecure && url.starts_with("http://")) { return .None }
+    .Some("OPENROUTER_BASE_URL must use https://")
+}
+
+pub fn answer(_route: u32, req: http.Request) -> http.Response
+    needs { sql.Db, http.Client, sre.Runtime, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let request_id = sre.gate.new_id() catch { e => return sre.gate.internal_error(e) }
+    let call = sre.gate.Call.open(request_id)
+    let evidence = Evidence {}
+    let asked: Option<Prompt> = .None
+    let outcome: Result<http.Response, sre.gate.Refusal> = try {
+        let p = prompt(req)?
+        asked = .Some(p.clone())
+        let _ = call.admit(req, sre.gate.scope("invoke", "llm_model", p.model), sre.gate.Refusals {
+            denied: sre.gate.refusal(403, "resource_unavailable", "Resource unavailable."),
+            unavailable: .Some(sre.gate.audit_unavailable()),
+            unauthenticated: sre.gate.unauthenticated(),
+            audit_unavailable: sre.gate.audit_unavailable(),
+        })?
+        .Ok(respond(mut call, mut evidence, p)?)
+    } catch {
+        sre.gate.Refused { why } => .Err(why)
+        e => return sre.gate.internal_error(e)
+    }
+    let retry_after: Option<str> = if outcome is .Err(why) { why.retry_after.clone() } else { .None }
+    let (released, end) = call.end(move outcome)
+    try {
+        record(call, end, asked, evidence)?
+        released
+    } catch {
+        _ => sre.gate.Refusal { retry_after, ..sre.gate.audit_unavailable() }.response(call.request_id)
+    }
+}
+
+/// Writes the terminal audit and, once the provider was called, the request's attribution: both
+/// or neither.
+priv fn record(c: sre.gate.Call, end: sre.gate.Ended, asked: Option<Prompt>, evidence: Evidence)
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let e = event(c, end, asked, evidence)?
+    if !evidence.invoked || c.stage == "audit" {
+        sre.gate.append(e)?
+        return
+    }
+    let a = evidence.assignment ?? fail sql.Error.Internal
+    let model: Option<str> = match evidence.credit { .Some(by) => .Some(by.model.clone()), .None => .None }
+    let provider: Option<str> = match evidence.credit { .Some(by) => .Some(by.provider.clone()), .None => .None }
+    sql.tx { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            sre.gate.append(e)?
+            let _ = sql"INSERT INTO request_attributions (request_id, audit_event_id, requested_alias, requested_model, requested_provider, requested_router, credited_model, credited_provider) VALUES (${c.request_id}, ${e.event_id}, ${a.alias}, ${a.concrete_model}, ${a.inference_provider}, ${a.router}, $model, $provider)".exec()?
+        }
+    }?
+}
+
+/// The audit event of a request: no subject before it was authorized, nor when storage failed.
+priv fn event(c: sre.gate.Call, end: sre.gate.Ended, asked: Option<Prompt>, evidence: Evidence) -> sre.gate.Event
+    needs { sre.Runtime, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let ids: Vec<(str, str)> = if asked is .Some(p) { p.ids.clone() } else { [] }
+    let e = sre.gate.Event {
+        event_id: sre.gate.new_id()?,
+        occurred_at: sre.time.now(),
+        operation: "responses.create",
+        action: "invoke",
+        stage: c.stage.clone(),
+        outcome: if end.status < 400 { "success" } else if end.status == 403 { "denied" } else { "error" },
+        reason: evidence.reason.clone(),
+        status: end.status,
+        retryable: end.status == 429 || end.status == 503 || end.status == 504,
+        latency_ms: end.latency_ms,
+        correlation: sre.gate.correlation(c.request_id, ids),
+    }
+    match c.stage {
+        "validation" => { e.reason = .Some("contract_validation_failed") }
+        "authentication" => { e.reason = .Some("authentication_failed") }
+        "audit" => {
+            e.reason = .Some("audit_unavailable")
+            e.acceptance = "rejected"
+            e.result = "suppressed"
+        }
+        _ => {
+            if c.caller is .Some(caller) { e.identity = sre.gate.identity_json(caller) }
+            if asked is .Some(p) {
+                e.resource = sre.gate.resource_json("llm_model", p.model)
+                e.model_alias_ref = std.json.encode(sre.gate.reference("model_alias", p.model))
+            }
+            if c.decision is .Some(decision) {
+                e.policy_decision = decision_json(decision, evidence.policy_version)
+                if decision is .Deny(cause) {
+                    e.reason = .Some("no_matching_grant")
+                    e.denial = .Some(cause.name())
+                }
+            }
+            if evidence.assignment is .Some(a) { e.routing = routing_json(a) }
+            if evidence.consumption is .Some(used) { e.consumption = std.json.encode(used) }
+        }
+    }
+    e
+}
+
+/// The grant decision, with the version of the limits that applied.
+priv fn decision_json(d: sre.gate.Decision, policy_version: Option<i64>) -> str needs { sre.Runtime } {
+    if d is .Allow(grant) && policy_version is .Some(version) {
+        let policy = std.json.encode(sre.gate.reference("policy", "consumption-limits:1:version:$version"))
+        return "{\"decision\":\"allow\",\"reason_code\":\"grant_matched\",\"policy_ref\":$policy,\"grant_ref\":${std.json.encode(sre.gate.reference("grant", grant))}}"
+    }
+    sre.gate.decision_json(d)
+}
+
+priv fn routing_json(a: Assignment) -> str needs { sre.Runtime } {
+    "{\"model_ref\":${std.json.encode(sre.gate.reference("model", a.concrete_model))},\"router\":\"openrouter\",\"provider_ref\":${std.json.encode(sre.gate.reference("provider", a.inference_provider))}}"
+}

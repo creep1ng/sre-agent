@@ -1,0 +1,77 @@
+/// Typed refusals and the one envelope they become.
+namespace sre.gate
+
+/// A refusal or failure a governed operation answers with `{error, request_id, retryable}`.
+pub struct Refusal {
+    pub status: u16
+    pub code: str
+    pub message: str
+    pub retryable: bool = false
+    pub retry_after: Option<str> = .None
+    /// Whether the answer carries `WWW-Authenticate: Bearer`.
+    pub challenge: bool = false
+    /// The audit stage recorded for it, when it is not the stage the request had reached.
+    pub stage: Option<str> = .None
+}
+
+/// A request that ends here, answered with `why`.
+pub struct Refused { pub why: Refusal }
+
+pub fn Refusal.stop(move r: Refusal) -> Refused { Refused { why: r } }
+
+pub fn refusal(status: u16, code: str, message: str) -> Refusal {
+    Refusal { status, code: code.clone(), message: message.clone() }
+}
+
+pub fn Refusal.at(move r: Refusal, stage: str) -> Refusal { Refusal { stage: .Some(stage.clone()), ..r } }
+pub fn Refusal.retry(move r: Refusal) -> Refusal { Refusal { retryable: true, ..r } }
+pub fn Refusal.retry_in(move r: Refusal, after: str) -> Refusal {
+    Refusal { retryable: true, retry_after: .Some(after.clone()), ..r }
+}
+pub fn Refusal.challenged(move r: Refusal) -> Refusal { Refusal { challenge: true, ..r } }
+
+/// Every credential condition, without saying which.
+pub fn unauthenticated() -> Refusal {
+    refusal(401, "authentication_failed", "Authentication failed.").at("authentication").challenged()
+}
+
+pub fn audit_unavailable() -> Refusal {
+    refusal(503, "audit_unavailable", "Audit unavailable.").retry().at("audit")
+}
+
+@derive(std.Json)
+priv struct ErrorBody { code: str, message: str }
+@derive(std.Json)
+priv struct Envelope { error: ErrorBody, request_id: str, retryable: bool }
+
+/// The only place a refusal becomes an HTTP response.
+pub fn Refusal.response(r: Refusal, request_id: str) -> http.Response {
+    let out = http.Response.json(r.status, Envelope {
+        error: ErrorBody { code: r.code.clone(), message: r.message.clone() },
+        request_id: request_id.clone(),
+        retryable: r.retryable,
+    })
+    if r.challenge { out = out.with_header("WWW-Authenticate", "Bearer") }
+    if r.retry_after is .Some(after) { out = out.with_header("Retry-After", after) }
+    out
+}
+
+/// A storage failure no route maps: logged, and answered without detail.
+pub fn internal_error(e: sql.Error) -> http.Response needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("unmapped storage failure: $e")
+    http.Response.text(500, "Internal Server Error")
+}
+
+/// The caller's `X-Request-ID` when it is a UUID, else a new one.
+pub fn request_id(req: http.Request) -> str needs { std.sys.Random } fails { sql.Error } {
+    if req.header("x-request-id") is .Some(given) {
+        if (try std.Uuid.parse(given)) is .Ok(id) { return id.text() }
+    }
+    new_id()?
+}
+
+/// A refusal worded by a status another component reports: a 401 challenges, a 503 is retryable.
+pub fn by_status(status: u16, code: str, message: str, retry_after: str = "5") -> Refusal {
+    let r = refusal(status, code, message)
+    if status == 401 { r.challenged() } else if status == 503 { r.retry_in(retry_after) } else { r }
+}

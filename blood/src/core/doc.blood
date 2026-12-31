@@ -1,0 +1,90 @@
+/// Reading and building the JSON documents the incident store keeps.
+namespace sre.doc
+
+pub fn text(s: str) -> std.json.Value { .Str(s.clone()) }
+pub fn int(n: i64) -> std.json.Value { .Number(std.json.Number { text: "$n" }) }
+pub fn flag(b: bool) -> std.json.Value { .Bool(b) }
+pub fn opt(s: Option<str>) -> std.json.Value { if s is .Some(t) { .Str(t.clone()) } else { .Null } }
+pub fn list(items: [std.json.Value]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(item.clone()) }
+    .List(out)
+}
+
+/// An object with these members, in this order.
+pub fn object(members: [(str, std.json.Value)]) -> std.json.Value {
+    let o = std.json.object()
+    for m in members { o.push(m.0, m.1) }
+    o.finish()
+}
+
+pub fn get(v: std.json.Value, key: str) -> Option<std.json.Value> { sre.json.member(v, key) }
+
+/// A string member, or `None` for anything else.
+pub fn str_at(v: std.json.Value, key: str) -> Option<str> {
+    if get(v, key) is .Some(.Str(s)) { .Some(s.clone()) } else { .None }
+}
+
+/// A nonempty string member.
+pub fn filled(v: std.json.Value, key: str) -> Option<str> {
+    let s = str_at(v, key)
+    if (s ?? "").is_empty() { .None } else { s }
+}
+
+pub fn int_at(v: std.json.Value, key: str) -> Option<i64> {
+    if get(v, key) is .Some(.Number(n)) { (try std.num.parse_i64(n.text)).ok() } else { .None }
+}
+
+pub fn is_object(v: std.json.Value) -> bool { v is .Object { .. } }
+
+/// An object member, or an empty object.
+pub fn object_at(v: std.json.Value, key: str) -> std.json.Value {
+    let found = get(v, key) ?? .Null
+    if is_object(found) { found } else { std.json.object().finish() }
+}
+
+/// The items of a list member, or none.
+pub fn items_at(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if get(v, key) is .Some(.List(items)) { for i in 0..items.len() { out.push(items.get(i).clone()) } }
+    out
+}
+
+/// Whether a member is present and neither null, false, zero nor empty.
+pub fn truthy(v: std.json.Value, key: str) -> bool { sre.json.truthy(get(v, key) ?? .Null) }
+
+pub fn has(v: std.json.Value, key: str) -> bool { get(v, key) is .Some(_) }
+
+pub fn keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys.get(i).clone()) } }
+    out
+}
+
+/// Sets one member in place, keeping the order of the others.
+pub fn set(mut v: std.json.Value, key: str, value: std.json.Value) {
+    let o = std.json.object()
+    let placed = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == key { if !placed { o.push(key, value) }; placed = true } else { o.push(keys.get(i), values.get(i)) }
+        }
+    }
+    if !placed { o.push(key, value) }
+    v = o.finish()
+}
+
+/// Copies every member of `patch` over `v`.
+pub fn merge(mut v: std.json.Value, patch: std.json.Value) {
+    for key in keys(patch) { set(mut v, key, get(patch, key) ?? .Null) }
+}
+
+pub fn same(a: std.json.Value, b: std.json.Value) -> bool { sre.json.canonical(a) == sre.json.canonical(b) }
+
+test "set replaces in place and appends what is new" {
+    let v = object([("a", int(1)), ("b", int(2))])
+    set(mut v, "a", text("x"))
+    set(mut v, "c", .Null)
+    assert std.json.encode(v) == r#"{"a":"x","b":2,"c":null}"#
+    assert !truthy(v, "c") && truthy(v, "a") && !truthy(v, "zz")
+}

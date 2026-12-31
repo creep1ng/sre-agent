@@ -1,0 +1,264 @@
+/// Authorized, bounded full-text retrieval over the chunks of one exact collection version.
+namespace sre.knowledge
+
+priv const SLUG_PATTERN: str = "^[a-z0-9][a-z0-9-]{0,99}$"
+priv const VERSION_PATTERN: str = "^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$"
+priv const MAX_CHUNK_INDEX: i64 = 1_000_000
+
+/// What a retrieval reads once it is authorized.
+priv enum Wanted { Matches { query: str, limit: i64 }, Chunk { document_id: str, section_id: str, index: i64 } }
+
+/// One retrieval: its action names the audited operation.
+priv struct Retrieval { action: str, collection_id: str, version: str, wanted: Wanted }
+
+@derive(std.Json, sql.Row)
+priv struct ChunkView {
+    collection_id: str
+    version: str
+    document_id: str
+    section_id: str
+    chunk_index: i64
+    title: str
+    source_ref: str
+    content: str
+}
+
+@derive(sql.Row)
+priv struct MatchRow {
+    collection_id: str
+    version: str
+    document_id: str
+    section_id: str
+    chunk_index: i64
+    title: str
+    source_ref: str
+    content: str
+    score: str
+}
+
+priv fn denied() -> sre.gate.Refusal { sre.gate.refusal(403, "resource_unavailable", "Resource unavailable.").at("authorization") }
+priv fn storage_unavailable() -> sre.gate.Refusal { sre.gate.refusal(503, "storage_unavailable", "Storage unavailable.").retry() }
+
+priv fn is_version_text(s: str) -> bool {
+    let first = if s.len() > 0 { s.byte(0) } else { '.' }
+    s.len() <= 64 && first != '.' && first != '+' && first != '-' && sre.vocabulary.all(s, { c =>
+        (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '+' || c == '-'
+    })
+}
+
+/// A path parameter, with a problem noted when it does not follow its pattern.
+priv fn slot(mut problems: Vec<std.json.Value>, req: http.Request, at: u64, name: str, pattern: str) -> str {
+    let value = sre.wire.param(req, at)
+    let fits = if pattern == VERSION_PATTERN { is_version_text(value) } else { sre.control.is_slug(value) }
+    if !fits {
+        problems.push(sre.detail.problem("string_pattern_mismatch", ["path", name.clone()], "String should match pattern '$pattern'", .Str(value.clone()), sre.detail.fact("pattern", .Str(pattern.clone()))))
+    }
+    value
+}
+
+priv fn number(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+
+/// Notes a problem when `n` is outside `min..=max`.
+priv fn bounded(mut problems: Vec<std.json.Value>, loc: [str], n: i64, min: i64, max: i64, input: std.json.Value) {
+    if n < min { problems.push(sre.detail.problem("greater_than_equal", loc, "Input should be greater than or equal to $min", input, sre.detail.fact("ge", number(min)))) }
+    if n > max { problems.push(sre.detail.problem("less_than_equal", loc, "Input should be less than or equal to $max", input, sre.detail.fact("le", number(max)))) }
+}
+
+/// Whether a JSON number is written as an integer.
+priv fn is_whole(text: str) -> bool { sre.vocabulary.all(text, { c => c == '-' || (c >= '0' && c <= '9') }) }
+
+/// An integer that may be too large to hold: then it is the end of the range it passed.
+priv fn clamped(text: str) -> i64 {
+    std.num.parse_i64(text) catch { _ => if text.starts_with("-") { std.i64.MIN } else { std.i64.MAX } }
+}
+
+/// The integer a path text names: blanks around it, a sign, single `_` between digits and a
+/// fraction of zeros are accepted.
+priv fn path_integer(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    let negative = s.starts_with("-")
+    if negative || s.starts_with("+") { s = s[1..].clone() }
+    let dot = s.find(".") catch { _ => s.len() }
+    if dot < s.len() && (dot + 1 == s.len() || !sre.vocabulary.all(s[dot + 1..], { c => c == '0' })) { return .None }
+    let digits = ""
+    let whole = s[0..dot].clone()
+    for part in whole.split("_") {
+        if part.is_empty() || !sre.vocabulary.all(part, { c => c >= '0' && c <= '9' }) { return .None }
+        digits.push(part)
+    }
+    .Some(clamped(if negative { "-$digits" } else { digits }))
+}
+
+priv fn search_request(req: http.Request) -> Retrieval fails { sre.detail.Unread } {
+    let sent = sre.detail.body(req)?
+    let problems: Vec<std.json.Value> = []
+    let collection_id = slot(mut problems, req, 0, "collection_id", SLUG_PATTERN)
+    let version = slot(mut problems, req, 1, "version", VERSION_PATTERN)
+    let query = ""
+    let limit: i64 = 10
+    match sent {
+        .None => problems.push(sre.detail.missing(["body"], .Null))
+        .Some(raw) => if raw is .Object { keys, .. } {
+            match sre.json.member(raw, "query") {
+                .None => problems.push(sre.detail.missing(["body", "query"], raw))
+                .Some(.Str(text)) => {
+                    query = text.clone()
+                    if text.is_empty() { problems.push(sre.detail.problem("string_too_short", ["body", "query"], "String should have at least 1 character", .Str(text.clone()), sre.detail.fact("min_length", number(1)))) }
+                    if !sre.json.sized(text, 0, 300) { problems.push(sre.detail.problem("string_too_long", ["body", "query"], "String should have at most 300 characters", .Str(text.clone()), sre.detail.fact("max_length", number(300)))) }
+                }
+                .Some(other) => problems.push(sre.detail.problem("string_type", ["body", "query"], "Input should be a valid string", other))
+            }
+            match sre.json.member(raw, "limit") {
+                .None => {}
+                .Some(.Number(n)) if is_whole(n.text) => {
+                    limit = clamped(n.text)
+                    bounded(mut problems, ["body", "limit"], limit, 1, 20, .Number(n.clone()))
+                }
+                .Some(other) => problems.push(sre.detail.problem("int_type", ["body", "limit"], "Input should be a valid integer", other))
+            }
+            let told: Vec<str> = []
+            for i in 0..keys.len() {
+                let name = keys.get(i).clone()
+                if name == "query" || name == "limit" || told.contains(name) { continue }
+                problems.push(sre.detail.problem("extra_forbidden", ["body", name.clone()], "Extra inputs are not permitted", sre.json.member(raw, name) ?? std.json.Value.Null))
+                told.push(name)
+            }
+        } else {
+            problems.push(sre.detail.problem("model_attributes_type", ["body"], "Input should be a valid dictionary or object to extract fields from", raw))
+        }
+    }
+    if problems.len() > 0 { fail sre.detail.Unread { response: sre.detail.answer(problems) } }
+    Retrieval { action: "bok.search", collection_id, version, wanted: .Matches { query, limit } }
+}
+
+priv fn chunk_request(req: http.Request) -> Retrieval fails { sre.detail.Unread } {
+    let problems: Vec<std.json.Value> = []
+    let collection_id = slot(mut problems, req, 0, "collection_id", SLUG_PATTERN)
+    let version = slot(mut problems, req, 1, "version", VERSION_PATTERN)
+    let document_id = slot(mut problems, req, 2, "document_id", SLUG_PATTERN)
+    let section_id = slot(mut problems, req, 3, "section_id", SLUG_PATTERN)
+    let text = sre.wire.param(req, 4)
+    let index: i64 = 0
+    match path_integer(text) {
+        .Some(n) => {
+            index = n
+            bounded(mut problems, ["path", "chunk_index"], n, 0, MAX_CHUNK_INDEX, .Str(text.clone()))
+        }
+        .None => problems.push(sre.detail.problem("int_parsing", ["path", "chunk_index"], "Input should be a valid integer, unable to parse string as an integer", .Str(text.clone())))
+    }
+    if problems.len() > 0 { fail sre.detail.Unread { response: sre.detail.answer(problems) } }
+    Retrieval { action: "bok.read", collection_id, version, wanted: .Chunk { document_id, section_id, index } }
+}
+
+/// `POST ../search` and `GET ../chunks/..`: the content of an exact version, read under locks
+/// that keep the caller's authority and the version's state as they were checked.
+priv fn retrieve(route: u32, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let request_id = sre.gate.new_id() catch { e => return sre.gate.internal_error(e) }
+    let c = sre.gate.Call.open(request_id)
+    let r = try {
+        if route == SEARCH { search_request(req)? } else { chunk_request(req)? }
+    } catch { sre.detail.Unread { response } => return response }
+    let id = "${r.collection_id}@${r.version}"
+    let outcome: Result<http.Response, sre.gate.Refusal> = try {
+        .Ok(read_content(mut c, r, id, req)?)
+    } catch {
+        sre.gate.Refused { why } => .Err(why)
+        e => return sre.gate.internal_error(e)
+    }
+    let (answer, end) = c.end(move outcome)
+    // A missing or unknown credential is not audited here; an inactive principal's is.
+    if end.status == 401 && !c.inactive { return answer }
+    let subject = c.caller is .Some(_)
+    let stage = c.stage.clone()
+    if (end.code ?? "") == "storage_unavailable" {
+        // Before an allow there is no subject to record; after it, storage is upstream.
+        subject = stage == "response"
+        stage = if subject { "upstream" } else { "authentication" }
+    }
+    try {
+        append(c, Record { operation: r.action, action: "read_metadata", stage, resource_type: "bok_collection", resource_id: id, subject }, end, end.code)?
+        answer
+    } catch { _ => sre.gate.audit_unavailable().response(c.request_id) }
+}
+
+priv fn read_content(mut c: sre.gate.Call, r: Retrieval, id: str, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let a = c.admit(req, sre.gate.scope(r.action, "bok_collection", id), sre.gate.Refusals {
+        denied: denied(),
+        unavailable: .Some(storage_unavailable()),
+        unauthenticated: sre.gate.unauthenticated(),
+        audit_unavailable: sre.gate.audit_unavailable(),
+    })?
+    let found: Option<std.json.Value> = try {
+        sql.tx { mut tx => provide { sql.InTx(tx.id()) } { read_locked(mut c, a, r, id)? } }?
+    } catch {
+        sre.gate.Refused { why } => fail sre.gate.Refused { why }
+        _ => fail storage_unavailable().stop()
+    }
+    http.Response.json(200, found ?? fail sre.gate.refusal(404, "resource_not_found", "Resource not found.").stop())
+}
+
+priv fn read_locked(mut c: sre.gate.Call, a: sre.gate.Admitted, r: Retrieval, id: str) -> Option<std.json.Value>
+    needs { sql.Db, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    if lock_authority(a.caller, r.action, id)? is .Some(cause) {
+        c.decision = .Some(.Deny(cause))
+        fail denied().stop()
+    }
+    let state = sql"SELECT status FROM bok_collection_versions WHERE collection_id = ${r.collection_id} AND version = ${r.version} FOR SHARE".scalar_opt<str>()? ?? ""
+    if state != "active" { fail sre.gate.refusal(503, "index_unavailable", "Index unavailable.").retry().stop() }
+    match r.wanted {
+        .Matches { query, limit } => .Some(search(r, query, limit)?)
+        .Chunk { document_id, section_id, index } => {
+            let found = sql"SELECT c.collection_id, c.version, c.document_id, c.section_id, c.chunk_index, d.title, d.source_ref, c.content FROM bok_section_chunks c JOIN bok_documents d ON d.collection_id = c.collection_id AND d.version = c.version AND d.document_id = c.document_id WHERE c.collection_id = ${r.collection_id} AND c.version = ${r.version} AND c.document_id = $document_id AND c.section_id = $section_id AND c.chunk_index = $index".query_opt<ChunkView>()?
+            match found { .Some(chunk) => .Some(sre.json.tree(chunk)), .None => .None }
+        }
+    }
+}
+
+/// Holds the authorization facts as they are and gives the first cause to deny, if any. The gate
+/// already allowed the request; this catches what was withdrawn since.
+priv fn lock_authority(caller: sre.gate.Caller, action: str, id: str) -> Option<sre.gate.Denial>
+    needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let who = caller.principal.principal_id.clone()
+    let principal = sql"SELECT status FROM principals WHERE principal_id = $who FOR SHARE".scalar_opt<str>()? ?? ""
+    let current = sql"SELECT credential_id FROM credentials WHERE credential_id = ${caller.credential_id} AND principal_id = $who AND status = 'active' AND (expires_at IS NULL OR expires_at > ${sre.time.now()}) FOR SHARE".scalar_opt<str>()?
+    let resource = sql"SELECT status FROM resources WHERE resource_type = 'bok_collection' AND resource_id = $id FOR SHARE".scalar_opt<str>()?
+    let grant = sql"SELECT grant_id FROM grants WHERE principal_id = $who AND action = $action AND resource_type = 'bok_collection' AND resource_id = $id AND effect = 'allow' AND status = 'active' FOR SHARE".scalar_opt<str>()?
+    if principal != "active" { return .Some(.PrincipalInactive) }
+    let .Some(state) = resource else { return .Some(.ResourceMissing) }
+    if state != "active" { return .Some(.ResourceInactive) }
+    if current is .None || grant is .None { return .Some(.GrantNotApplicable) }
+    .None
+}
+
+/// The best matches first; equal ones in document, section and chunk order.
+priv fn search(r: Retrieval, query: str, limit: i64) -> std.json.Value needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT c.collection_id, c.version, c.document_id, c.section_id, c.chunk_index, d.title, d.source_ref, c.content, ts_rank_cd(to_tsvector('english', c.content), websearch_to_tsquery('english', $query))::text AS score FROM bok_section_chunks c JOIN bok_documents d ON d.collection_id = c.collection_id AND d.version = c.version AND d.document_id = c.document_id WHERE c.collection_id = ${r.collection_id} AND c.version = ${r.version} AND to_tsvector('english', c.content) @@ websearch_to_tsquery('english', $query) ORDER BY ts_rank_cd(to_tsvector('english', c.content), websearch_to_tsquery('english', $query)) DESC, c.document_id, c.section_id, c.chunk_index LIMIT $limit".query_as<MatchRow>()?
+    let results: Vec<std.json.Value> = []
+    for m in rows {
+        let o = std.json.object()
+        o.push("collection_id", .Str(m.collection_id.clone()))
+        o.push("version", .Str(m.version.clone()))
+        o.push("document_id", .Str(m.document_id.clone()))
+        o.push("section_id", .Str(m.section_id.clone()))
+        o.push("chunk_index", number(m.chunk_index))
+        o.push("title", .Str(m.title.clone()))
+        o.push("source_ref", .Str(m.source_ref.clone()))
+        o.push("content", .Str(m.content.clone()))
+        o.push("score", .Number(std.json.Number { text: float_text(m.score) }))
+        results.push(o.finish())
+    }
+    let out = std.json.object()
+    out.push("results", sre.json.tree(results))
+    out.finish()
+}
+
+/// PostgreSQL's shortest text of a rank, with a fraction even when it is whole.
+priv fn float_text(s: str) -> str { if s.contains(".") || s.contains("e") { s.clone() } else { "$s.0" } }
+
+test "a path integer is read as leniently as the contract reads it" {
+    assert path_integer(" +1_000.00 ") == Option<i64>.Some(1000) && path_integer("-0") == Option<i64>.Some(0) && path_integer("007") == Option<i64>.Some(7)
+    assert path_integer("99999999999999999999") == Option<i64>.Some(std.i64.MAX)
+    for bad in ["", "1__0", "_1", "5.", "5.1", "1e3", "- 1", "++1", "0x1"] { assert path_integer(bad) is .None }
+}

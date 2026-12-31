@@ -1,0 +1,124 @@
+/// The durable postmortem artifact: versioned content that people write and review.
+namespace sre.incident
+
+pub const MAX_POSTMORTEM_TEXT: u64 = 4000
+pub const MAX_POSTMORTEM_ITEMS: u64 = 50
+
+/// The content does not satisfy the minimum contract; `why` is told to the writer.
+@derive(Eq, Show)
+pub struct BadPostmortem { pub why: str }
+
+@derive(sql.Row)
+pub struct Postmortem {
+    pub postmortem_id: str
+    pub incident_id: str
+    pub version: i64
+    pub run_ids: Json
+    pub created_at: sre.time.Ts
+    pub updated_at: sre.time.Ts
+    pub content: Json
+    pub edited_by: str
+    pub review_version: Option<i64>
+    pub outcome: Option<str>
+    pub reviewer_id: Option<str>
+    pub comment: Option<str>
+    pub reviewed_at: Option<sre.time.Ts>
+}
+
+/// Only a review of the current version counts: an edit voids older ones.
+pub fn Postmortem.approved(p: Postmortem) -> bool {
+    p.review_version == .Some(p.version) && p.outcome == .Some("approved")
+}
+
+/// The current version and its latest review. `lock` serializes edits with the close.
+pub fn get_postmortem(incident_id: str, lock: bool = false) -> Option<Postmortem> needs { sql.Db } fails { sql.Error } {
+    if lock { let _ = sql"SELECT version FROM incident.postmortems WHERE incident_id = $incident_id FOR UPDATE".scalar_opt<i64>()? }
+    sql"SELECT p.postmortem_id, p.incident_id, p.version, p.run_ids, p.created_at, p.updated_at, r.content, r.edited_by, v.version AS review_version, v.outcome, v.reviewer_id, v.comment, v.reviewed_at FROM incident.postmortems p JOIN incident.postmortem_revisions r ON r.postmortem_id = p.postmortem_id AND r.version = p.version LEFT JOIN LATERAL (SELECT * FROM incident.postmortem_reviews x WHERE x.postmortem_id = p.postmortem_id ORDER BY x.sequence DESC LIMIT 1) v ON true WHERE p.incident_id = $incident_id".query_opt<Postmortem>()?
+}
+
+pub fn known_events(incident_id: str, ids: Vec<str>) -> u64 needs { sql.Db } fails { sql.Error } {
+    if ids.is_empty() { return 0 }
+    sql"SELECT count(DISTINCT event_id) FROM incident.run_events WHERE incident_id = $incident_id AND event_id IN ${sql.list(ids)}".scalar<i64>()?.to_u64()
+}
+
+/// Writes the next version; an `expected` of 0 creates it.
+pub fn save_postmortem(id: str, incident_id: str, expected: i64, content: std.json.Value, run_ids: Vec<str>, actor: str, now: sre.time.Ts)
+    needs { sql.Db } fails { sql.Error, Rejected } {
+    let version = expected + 1
+    let runs = std.json.encode(run_ids)
+    let document = std.json.encode(content)
+    let written: Option<i64> = if expected == 0 {
+        sql"INSERT INTO incident.postmortems (postmortem_id, incident_id, version, run_ids, created_at, updated_at) VALUES ($id, $incident_id, 1, $runs, $now, $now) ON CONFLICT DO NOTHING RETURNING version".scalar_opt<i64>()?
+    } else {
+        sql"UPDATE incident.postmortems SET version = $version, run_ids = $runs, updated_at = $now WHERE postmortem_id = $id AND incident_id = $incident_id AND version = $expected RETURNING version".scalar_opt<i64>()?
+    }
+    if written is .None { fail Rejected { why: .Stale } }
+    let _ = sql"INSERT INTO incident.postmortem_revisions (postmortem_id, version, content, edited_by, edited_at) VALUES ($id, $version, $document, $actor, $now)".exec()?
+}
+
+pub fn review_postmortem(id: str, version: i64, outcome: str, reviewer: str, comment: Option<str>, now: sre.time.Ts)
+    needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO incident.postmortem_reviews (postmortem_id, version, outcome, reviewer_id, comment, reviewed_at) VALUES ($id, $version, $outcome, $reviewer, $comment, $now)".exec()?
+}
+
+priv const SECTIONS: [str; 9] = ["actions_taken", "cause", "impact", "pending", "strategy", "summary", "timeline", "unknowns", "verification"]
+priv const SECTION_NAMES: str = "['actions_taken', 'cause', 'impact', 'pending', 'strategy', 'summary', 'timeline', 'unknowns', 'verification']"
+
+priv fn exactly(v: std.json.Value, names: [str]) -> bool {
+    (try sre.json.closed(v, names)).is_ok() && names.len() == unique_keys(v)
+}
+priv fn unique_keys(v: std.json.Value) -> u64 {
+    let seen: Set<str> = []
+    for k in sre.doc.keys(v) { let _ = seen.insert(k.clone()) }
+    seen.len()
+}
+
+priv fn check_text(v: std.json.Value, field: str) fails { BadPostmortem } {
+    if v is .Str(s) && !s.trim().is_empty() && sre.json.sized(s, 1, MAX_POSTMORTEM_TEXT) { return }
+    fail BadPostmortem { why: "$field must be nonblank text of at most $MAX_POSTMORTEM_TEXT" }
+}
+
+priv fn check_items(content: std.json.Value, field: str) -> Vec<std.json.Value> fails { BadPostmortem } {
+    let items = sre.doc.items_at(content, field)
+    if !(sre.doc.get(content, field) is .Some(.List(_))) || items.len() > MAX_POSTMORTEM_ITEMS {
+        fail BadPostmortem { why: "$field must be a list of at most $MAX_POSTMORTEM_ITEMS" }
+    }
+    items
+}
+
+pub fn is_event_id(s: str) -> bool {
+    s.len() > 4 && s.len() <= 64 && s.starts_with("evt_") && sre.vocabulary.all(s, { b => (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' })
+}
+
+priv fn cited(entry: std.json.Value, field: str) -> str fails { BadPostmortem } {
+    if !exactly(entry, ["event_id", "description"]) { fail BadPostmortem { why: "$field entries require exactly event_id and description" } }
+    check_text(sre.doc.get(entry, "description") ?? .Null, field)?
+    let id = sre.doc.str_at(entry, "event_id") ?? ""
+    if !is_event_id(id) { fail BadPostmortem { why: "$field entries must cite an event id" } }
+    id
+}
+
+/// Checks the minimum sections and gives every event id the content cites. The caller still has
+/// to prove those events exist in this incident.
+pub fn validate_postmortem(content: std.json.Value) -> Vec<str> fails { BadPostmortem } {
+    if !exactly(content, SECTIONS) { fail BadPostmortem { why: "content requires exactly $SECTION_NAMES" } }
+    for field in ["summary", "impact", "strategy", "verification"] { check_text(sre.doc.get(content, field) ?? .Null, field)? }
+    let cause = sre.doc.get(content, "cause") ?? .Null
+    let grade = sre.doc.str_at(cause, "certainty") ?? ""
+    if !exactly(cause, ["statement", "certainty"]) || !sre.json.one_of(grade, ["confirmed", "probable", "hypothesis", "unknown"]) {
+        fail BadPostmortem { why: "cause requires a statement and a ['confirmed', 'hypothesis', 'probable', 'unknown'] grade" }
+    }
+    check_text(sre.doc.get(cause, "statement") ?? .Null, "cause.statement")?
+    for field in ["pending", "unknowns"] { for item in check_items(content, field)? { check_text(item, field)? } }
+    let timeline = check_items(content, "timeline")?
+    if timeline.is_empty() { fail BadPostmortem { why: "timeline requires at least one cited event" } }
+    let ids: Vec<str> = []
+    for field in ["timeline", "actions_taken"] {
+        // An action is listed as performed only with the event that confirms it.
+        for entry in check_items(content, field)? {
+            let id = cited(entry, field)?
+            if !ids.contains(id) { ids.push(id) }
+        }
+    }
+    ids
+}

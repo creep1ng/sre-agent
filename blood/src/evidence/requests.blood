@@ -1,0 +1,178 @@
+/// Who was asked to answer each request and who is credited, beside what it consumed.
+namespace sre.evidence
+
+/// The routing kept with a request when its provider was called. It never changes.
+@derive(sql.Row)
+priv struct Snapshot {
+    request_id: str
+    audit_event_id: str
+    requested_alias: str
+    requested_model: str
+    requested_provider: str
+    requested_router: str
+    credited_model: Option<str>
+    credited_provider: Option<str>
+}
+
+@derive(std.Json)
+priv struct Requested { availability: str, alias: Option<str>, model: Option<str>, provider: Option<str>, router: Option<str> }
+@derive(std.Json)
+priv struct Credited { availability: str, value: Option<str> }
+@derive(std.Json)
+priv struct Navigation { status: str }
+@derive(std.Json)
+priv struct Item {
+    request_id: str
+    month: str
+    requested_assignment: Requested
+    credited_model: Credited
+    credited_provider: Credited
+    attribution_status: str
+    consumption: std.json.Value
+    navigation: Navigation
+}
+
+priv fn credited(value: Option<str>) -> Credited {
+    Credited { availability: if value is .Some(_) { "available" } else { "unavailable" }, value: value.clone() }
+}
+
+/// The attribution of each selected request. A snapshot that is not linked to a selected answer,
+/// or consumption out of its contract, fails the read: raw stored data is never passed on.
+pub fn attribute(by: Selector, rows: Vec<UsageRow>) -> std.json.Value needs { sql.Db } fails { sql.Error } {
+    let requests = reconcile(rows)?
+    let ids: Vec<str> = []
+    for r in requests { ids.push(r.request_id.clone()) }
+    let wanted = std.json.encode(ids)
+    let snapshots = sql"SELECT request_id, audit_event_id, requested_alias, requested_model, requested_provider, requested_router, credited_model, credited_provider FROM request_attributions WHERE request_id IN (SELECT jsonb_array_elements_text($wanted::jsonb))".query_as<Snapshot>()?
+    let by_request: Map<str, Snapshot> = []
+    for s in snapshots { by_request.insert(s.request_id.clone(), s.clone()) }
+    let items: Vec<Item> = []
+    let from: u64 = 0
+    for r in requests {
+        let to = from
+        while to < rows.len() && rows[to].request_id == r.request_id { to += 1 }
+        let events = rows.slice(from, to)
+        from = to
+        if (try std.Uuid.parse(r.request_id)).is_err() { fail sql.Error.Decode }
+        let used = r.consumption ?? std.json.Value.Null
+        if !(used is .Null) && !is_consumption(used) { fail sql.Error.Decode }
+        items.push(match by_request.lookup(r.request_id) {
+            .Some(s) => attributed(r, s, events, used)?
+            .None => unattributed(r, events, used)
+        })
+    }
+    let o = std.json.object()
+    o.push("filter", filter_json(by))
+    o.push("items", sre.json.tree(items))
+    o.finish()
+}
+
+priv fn attributed(r: RequestUsage, s: Snapshot, events: Vec<UsageRow>, used: std.json.Value) -> Item fails { sql.Error } {
+    let linked = false
+    for e in events { if e.event_id == s.audit_event_id && (e.stage == "response" || e.stage == "upstream") { linked = true } }
+    if !linked || (try std.Uuid.parse(s.audit_event_id)).is_err() { fail sql.Error.Decode }
+    Item {
+        request_id: r.request_id.clone(),
+        month: r.month.clone(),
+        requested_assignment: Requested {
+            availability: "available",
+            alias: .Some(s.requested_alias.clone()),
+            model: .Some(s.requested_model.clone()),
+            provider: .Some(s.requested_provider.clone()),
+            router: .Some(s.requested_router.clone()),
+        },
+        credited_model: credited(s.credited_model),
+        credited_provider: credited(s.credited_provider),
+        attribution_status: if s.credited_model is .Some(_) && s.credited_provider is .Some(_) { "available" } else { "partial" },
+        consumption: used.clone(),
+        navigation: Navigation { status: "unsupported" },
+    }
+}
+
+/// A request that never reached its provider has no attribution to give; one that did, before
+/// attributions were kept, is legacy. Neither is rebuilt from today's aliases.
+priv fn unattributed(r: RequestUsage, events: Vec<UsageRow>, used: std.json.Value) -> Item {
+    let reached = false
+    for e in events { if e.stage == "response" || e.stage == "upstream" { reached = true } }
+    Item {
+        request_id: r.request_id.clone(),
+        month: r.month.clone(),
+        requested_assignment: Requested { availability: "unavailable", alias: .None, model: .None, provider: .None, router: .None },
+        credited_model: credited(.None),
+        credited_provider: credited(.None),
+        attribution_status: if reached { "legacy" } else { "unavailable" },
+        consumption: used.clone(),
+        navigation: Navigation { status: "unsupported" },
+    }
+}
+
+priv const MEMBERS: [str; 9] = ["availability", "source", "input_tokens", "output_tokens", "total_tokens", "billed_usd", "currency", "precision", "pricing_context"]
+
+/// Whether a stored consumption keeps the contract: `complete` has every member, `partial` some,
+/// the other two none, and an amount always comes with what prices it.
+pub fn is_consumption(v: std.json.Value) -> bool {
+    if (try sre.json.closed(v, MEMBERS)).is_err() { return false }
+    for name in MEMBERS { if sre.json.member(v, name) is .None { return false } }
+    let tokens: Vec<i64> = []
+    let present: u64 = 0
+    for name in ["input_tokens", "output_tokens", "total_tokens"] {
+        match sre.json.member(v, name) {
+            .Some(.Number(n)) => {
+                let count = std.num.parse_i64(n.text) catch { _ => return false }
+                if count < 0 { return false }
+                tokens.push(count)
+            }
+            .Some(.Null) => ()
+            _ => return false
+        }
+    }
+    if tokens.len() == 3 && (try tokens[0].checked_add(tokens[1])).ok() != .Some(tokens[2]) { return false }
+    present = tokens.len()
+    let priced = sre.responses.is_text(sre.json.member(v, "currency"), "USD") && sre.responses.is_text(sre.json.member(v, "precision"), "exact")
+        && is_pricing(sre.json.member(v, "pricing_context"))
+    let unpriced = sre.json.member(v, "currency") is .Some(.Null) && sre.json.member(v, "precision") is .Some(.Null) && sre.json.member(v, "pricing_context") is .Some(.Null)
+    match sre.json.member(v, "billed_usd") {
+        .Some(.Str(s)) => {
+            if !is_amount(s) || !priced { return false }
+            present += 1
+        }
+        .Some(.Null) => if !unpriced { return false }
+        _ => return false
+    }
+    if !sre.responses.is_text(sre.json.member(v, "source"), "openrouter") { return false }
+    match sre.json.member(v, "availability") {
+        .Some(.Str(state)) => match state {
+            "complete" => present == 4
+            "partial" => present > 0 && present < 4
+            "absent" | "unavailable" => present == 0
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// `^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$`, at most 64 characters.
+priv fn is_amount(s: str) -> bool {
+    let parts = s.split(".")
+    if s.len() > 64 || parts.len() > 2 { return false }
+    for part in parts { if part.is_empty() || !sre.responses.digits_only(part) { return false } }
+    parts[0] == "0" || parts[0].byte(0) != '0'
+}
+
+priv fn is_pricing(v: Option<std.json.Value>) -> bool {
+    let .Some(p) = v else { return false }
+    if (try sre.json.closed(p, ["observed_at", "price_version"])).is_err() { return false }
+    let at = sre.json.text(p, "observed_at") catch { _ => return false }
+    let version = sre.json.text(p, "price_version") catch { _ => return false }
+    (try sre.time.parse(at)).is_ok() && sre.json.sized(version, 1, 128)
+}
+
+priv fn keeps(s: str) -> bool { is_consumption(sre.json.parse(s) ?? std.json.Value.Null) }
+
+test "stored consumption is checked before it is passed on" {
+    let whole = r#"{"availability":"complete","source":"openrouter","input_tokens":1,"output_tokens":2,"total_tokens":3,"billed_usd":"0.10","currency":"USD","precision":"exact","pricing_context":{"observed_at":"2026-12-01T00:00:00Z","price_version":"v"}}"#
+    assert keeps(whole)
+    for (from, to) in [("\"0.10\"", "\"01\""), ("complete", "partial"), ("\"USD\"", "null"), ("\"total_tokens\":3", "\"total_tokens\":4"), ("00Z", "00"), ("\"v\"", "\"\""), ("openrouter", "other")] {
+        assert !keeps(whole.replace(from, to))
+    }
+}

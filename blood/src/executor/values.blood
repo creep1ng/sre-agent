@@ -1,0 +1,103 @@
+/// Reading JSON whose shape this service does not control: the daemon's and the flag listener's
+/// answers, and journal records.
+namespace sre.executor
+
+/// The member `key` of an object, `Null` when it is absent. Reading a member of anything else is
+/// an answer outside the contract this service was written against.
+priv fn field(v: std.json.Value, key: str) -> std.json.Value fails { Fault } {
+    if !v.is_object() { fail Fault.Crash }
+    match v.get_view(key) { .Some(found) => found.to_owned(), .None => std.json.Value.Null }
+}
+
+/// The member `key`, which must be there.
+priv fn need(v: std.json.Value, key: str) -> std.json.Value fails { Fault } {
+    match v.get_view(key) { .Some(found) => found.to_owned(), .None => fail Fault.Crash }
+}
+
+/// The member `key`, or an empty object when it is absent, null or empty.
+priv fn section(v: std.json.Value, key: str) -> std.json.Value fails { Fault } {
+    let found = field(v, key)?
+    if sre.json.truthy(found) { found } else { std.json.object().finish() }
+}
+
+/// The items of the list `key`; absent, null and empty read as no items.
+priv fn items(v: std.json.Value, key: str) -> Vec<std.json.Value> fails { Fault } {
+    listed(field(v, key)?)?
+}
+
+priv fn listed(v: std.json.Value) -> Vec<std.json.Value> fails { Fault } {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .List(found) => { for i in 0..found.len() { out.push(found.get(i).clone()) } }
+        _ => if sre.json.truthy(v) { fail Fault.Crash }
+    }
+    out
+}
+
+priv fn is_text(v: std.json.Value, wanted: str) -> bool { if v is .Str(s) { s == wanted } else { false } }
+
+/// Whether a journal record is of this kind.
+priv fn is_kind(record: std.json.Value, kind: str) -> bool {
+    if record.get_view("kind") is .Some(found) { is_text(found, kind) } else { false }
+}
+
+priv fn text(s: str) -> std.json.Value { .Str(s.clone()) }
+
+priv fn number(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+
+priv fn list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(item.clone()) }
+    .List(move out)
+}
+
+/// `v` with the member `key` replaced in its place, or added at the end.
+priv fn with(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let placed = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == key {
+                out.push(key, value)
+                placed = true
+            } else { out.push(keys.get(i), values.get(i)) }
+        }
+    }
+    if !placed { out.push(key, value) }
+    out.finish()
+}
+
+/// Equality by content: member order does not count, and numbers compare by value.
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Number(x) => {
+            let .Number(y) = b else { return false }
+            if x.text == y.text { return true }
+            let p = std.num.parse_f64(x.text) catch { _ => return false }
+            let q = std.num.parse_f64(y.text) catch { _ => return false }
+            p == q
+        }
+        .List(x) => {
+            let .List(y) = b else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if !same(x.get(i), y.get(i)) { return false } }
+            true
+        }
+        .Object { keys, values } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys.get(i)) else { return false }
+                if !same(values.get(i), other) { return false }
+            }
+            true
+        }
+        _ => a == b
+    }
+}
+
+test "equality ignores member order and an absent member is not a null one" {
+    let a = sre.json.parse(r#"{"a": 1, "b": [true, null]}"#) ?? std.json.Value.Null
+    let b = sre.json.parse(r#"{"b": [true, null], "a": 1.0}"#) ?? std.json.Value.Null
+    assert same(a, b)
+    assert !same(a, with(b, "a", std.json.Value.Null))
+}

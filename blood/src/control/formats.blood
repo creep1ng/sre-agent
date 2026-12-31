@@ -1,0 +1,111 @@
+/// The formats the control bodies and paths share, and what each resource type means.
+namespace sre.control
+
+priv fn lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn alnum(c: u8) -> bool { lower(c) || digit(c) || (c >= 'A' && c <= 'Z') }
+
+/// Lower case letters, digits and hyphens, `min` to `max` of them, with a letter first and no
+/// hyphen last: a skill id (from 4) or a model alias (from 3).
+priv fn is_name(s: str, min: u64, max: u64) -> bool {
+    s.len() >= min && s.len() <= max && lower(s.byte(0)) && s.byte(s.len() - 1) != '-'
+        && sre.vocabulary.all(s, { c => lower(c) || digit(c) || c == '-' })
+}
+
+pub fn is_skill_id(s: str) -> bool { is_name(s, 4, 64) }
+
+/// `^[a-z0-9][a-z0-9-]{0,99}$`: a collection, document or section id.
+pub fn is_slug(s: str) -> bool {
+    s.len() >= 1 && s.len() <= 100 && s.byte(0) != '-' && sre.vocabulary.all(s, { c => lower(c) || digit(c) || c == '-' })
+}
+
+/// `major.minor.patch` without leading zeros, 32 characters at most.
+pub fn is_version(s: str) -> bool {
+    let parts = s.split(".")
+    if s.len() > 32 || parts.len() != 3 { return false }
+    for part in parts {
+        if part.len() == 0 || !sre.vocabulary.all(part, { c => digit(c) }) || (part.len() > 1 && part.byte(0) == '0') { return false }
+    }
+    true
+}
+
+/// `^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,199}$`
+priv fn is_catalog_id(s: str) -> bool {
+    s.len() >= 1 && s.len() <= 200 && alnum(s.byte(0))
+        && sre.vocabulary.all(s, { c => alnum(c) || c == '.' || c == '_' || c == ':' || c == '@' || c == '/' || c == '-' })
+}
+
+/// `vendor/model`
+priv fn is_concrete_model(s: str) -> bool {
+    let slash = s.find("/") catch { _ => return false }
+    slash > 0 && slash + 1 < s.len()
+        && sre.vocabulary.all(s[0..slash], { c => alnum(c) || c == '.' || c == '_' || c == '-' })
+        && sre.vocabulary.all(s[slash + 1..], { c => alnum(c) || c == '.' || c == '_' || c == ':' || c == '-' })
+}
+
+/// At most 16 distinct tags of 1 to 50 characters.
+priv fn are_tags(tags: Vec<str>) -> bool {
+    if tags.len() > 16 { return false }
+    for i in 0..tags.len() {
+        let t = tags[i].clone()
+        if t.len() < 1 || t.len() > 50 || !(lower(t.byte(0)) || digit(t.byte(0))) { return false }
+        if !sre.vocabulary.all(t, { c => lower(c) || digit(c) || c == '.' || c == '_' || c == '-' }) { return false }
+        for j in 0..i { if tags[j] == t { return false } }
+    }
+    true
+}
+
+priv fn is_visibility(s: str) -> bool { sre.json.one_of(s, ["public", "private", "hidden"]) }
+
+/// Fails unless `ok`.
+priv fn must(ok: bool) fails { sre.json.Invalid } { if !ok { fail sre.json.Invalid {} } }
+
+/// The source that owns a catalog type's entries; `None` for a type the catalog does not list.
+priv fn source_of(kind: str) -> Option<str> {
+    match kind {
+        "llm_model" => .Some("model_alias")
+        "mcp_server" | "mcp_tool" => .Some("mcp")
+        "skill" => .Some("skill")
+        "bok_collection" => .Some("bok")
+        "incident_workflow" => .Some("incident_workflow")
+        "service_operation" => .Some("deploy_executor")
+        _ => .None
+    }
+}
+
+/// Whether an entry of the type may be in the state.
+priv fn has_state(kind: str, state: str) -> bool {
+    if state == "active" || state == "inactive" { return source_of(kind) is .Some(_) }
+    match kind {
+        "mcp_server" | "mcp_tool" => state == "registered" || state == "revoked"
+        "skill" => state == "draft" || state == "published" || state == "revoked"
+        "bok_collection" => state == "draft" || state == "indexing" || state == "revoked"
+        _ => false
+    }
+}
+
+/// Whether a grant over the resource type may carry the action. Exact names: the policy matches
+/// a grant's action exactly, so a refinement such as `invoke.delete` would grant nothing.
+priv fn admits(kind: str, action: str) -> bool {
+    match kind {
+        "llm_model" => sre.json.one_of(action, ["admin.read", "admin.write", "invoke"])
+        "mcp_server" | "mcp_tool" => sre.json.one_of(action, ["admin.write", "mcp.discovery", "mcp.invoke"])
+        "skill" => sre.json.one_of(action, ["admin.write", "skill.discovery", "skill.read", "skill.invoke", "invoke"])
+        "bok_collection" => sre.json.one_of(action, ["admin.write", "bok.discovery", "bok.search", "bok.read"])
+        "administrative_control" => sre.json.one_of(action, ["admin.read", "admin.write"])
+        "incident_workflow" => sre.json.one_of(action, [
+            "run.start", "run.read", "run.command", "run.approve", "run.read_context", "alert.read", "alert.triage",
+            "alert.dismiss", "alert.associate", "incident.declare", "change.read", "change.write",
+        ])
+        "service_operation" => action == "mitigation.execute"
+        _ => false
+    }
+}
+
+test "names, slugs and versions follow the published patterns" {
+    assert is_skill_id("a-b1") && !is_skill_id("abc") && !is_skill_id("abc-") && !is_skill_id("1abc") && !is_skill_id("ab_c")
+    assert is_slug("1") && is_slug("a-") && !is_slug("-a") && !is_slug("") && !is_slug("A")
+    assert is_version("0.10.2") && !is_version("01.0.0") && !is_version("1.0") && !is_version("1.0.") && !is_version("1.0.0-a")
+    assert is_concrete_model("a/b:c") && !is_concrete_model("a/b/c") && !is_concrete_model("/b") && !is_concrete_model("a:b/c") && !is_concrete_model("a/")
+    assert is_catalog_id("a/b@1:2") && !is_catalog_id("/a") && !is_catalog_id("")
+}

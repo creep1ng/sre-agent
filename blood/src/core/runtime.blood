@@ -1,0 +1,114 @@
+/// The process-wide state a request may use: the audit key and the keys verified so far.
+namespace sre
+
+pub shareable service Runtime {
+    /// A setting from the process environment; empty reads as unset.
+    fn setting(name: str) -> Option<str>
+    /// HMAC-SHA-256 under the audit key, in hex.
+    fn audit_mac(message: [u8]) -> str
+    /// Whether this process already verified exactly this key for this stored hash.
+    fn key_verified(credential_id: str, key_hash: str, key: str) -> bool
+    fn remember_key(credential_id: str, key_hash: str, key: str)
+    /// scrypt, at most two at a time: each takes 16 MB and a whole core.
+    fn scrypt_matches(key: str, encoded: str) -> bool
+    fn scrypt_encode(key: str, salt: [u8]) -> str
+}
+
+priv const MAX_REMEMBERED: u64 = 1024
+priv const SCRYPT_SLOTS: u64 = 2
+
+/// `secret` is random per process. A tag answers only "this key matches this hash", which stays
+/// true; whether the credential is active is read from the database on every request.
+pub layer Runtime.Live(move settings: Map<str, str>, move audit_key: str, move secret: Vec<u8>): Runtime {
+    let tags: std.sync.Mutex<std.SecureMap<str, str>> = new_tags(secret)
+    let slots: std.sync.Semaphore = std.sync.Semaphore.new(SCRYPT_SLOTS)
+
+    fn setting(name: str) -> Option<str> {
+        let value = settings.lookup(name) ?? ""
+        if value.is_empty() { .None } else { .Some(value) }
+    }
+    fn audit_mac(message: [u8]) -> str { std.enc.hex_32(std.crypto.hmac_sha256(std.bytes.of_str(audit_key), message)) }
+    fn key_verified(credential_id: str, key_hash: str, key: str) -> bool {
+        let want = tag(secret, credential_id, key_hash, key)
+        tags.with { mut m =>
+            match m.get_cloned(credential_id) {
+                .Some(known) => std.crypto.ct_eq(known, want)
+                .None => false
+            }
+        }
+    }
+    fn remember_key(credential_id: str, key_hash: str, key: str) {
+        let made = tag(secret, credential_id, key_hash, key)
+        tags.with { mut m =>
+            if m.len() >= MAX_REMEMBERED { m.clear() }
+            m.insert(credential_id.clone(), made)
+        }
+    }
+    fn scrypt_matches(key: str, encoded: str) -> bool {
+        slots.acquire(1)
+        defer slots.release(1)
+        matches(key, encoded)
+    }
+    fn scrypt_encode(key: str, salt: [u8]) -> str {
+        slots.acquire(1)
+        defer slots.release(1)
+        encode(key, salt)
+    }
+}
+
+/// The environment names the backend reads. Anything else is not a setting.
+pub const SETTINGS: [str; 26] = [
+    "AUDIT_HMAC_KEY", "OPENROUTER_API_KEY", "OPENROUTER_MANAGEMENT_API_KEY", "OPENROUTER_TIMEOUT_SECONDS",
+    "OPENROUTER_BASE_URL", "OPENROUTER_ALLOW_INSECURE_BASE_URL", "GRAFANA_MCP_ENDPOINT", "GRAFANA_MCP_TOKEN",
+    "MCP_GRAFANA_SERVER_TOKEN", "INVESTIGATOR_GATEWAY_URL", "INVESTIGATOR_GATEWAY_API_KEY",
+    "INVESTIGATOR_MODEL_ALIAS", "INVESTIGATOR_OUTPUT_LANGUAGE", "INVESTIGATOR_TOOL_TIMEOUT_SECONDS",
+    "VERIFICATION_DELAY_SECONDS", "POSTMORTEM_DRAFT", "DEPLOY_EXECUTOR_URL", "DEPLOY_EXECUTOR_SIGNING_KEY",
+    "ALERT_INTAKE_GRAFANA_SECRET", "ALERT_INTAKE_PRINCIPAL_ID", "CHAT_TAPS_WORKER", "TELEGRAM_TIMEZONE",
+    "CONSOLE_PUBLIC_URL", "SRE_AGENT_APPLICATION_VERSION", "SRE_AGENT_BUILD_REVISION", "AGENT_DIR",
+]
+
+pub fn read_settings() -> Map<str, str> needs { std.sys.Env } {
+    let out: Map<str, str> = []
+    for name in SETTINGS { if std.sys.Env.var(name) is .Some(value) { out.insert(name.clone(), value.clone()) } }
+    out
+}
+
+priv fn new_tags(secret: Vec<u8>) -> std.sync.Mutex<std.SecureMap<str, str>> {
+    std.sync.Mutex.new(std.SecureMap.with_key<str, str>(std.crypto.SipKey.from_bytes(secret_16(secret))))
+}
+
+priv fn secret_16(secret: Vec<u8>) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16u64 { out[i] = secret[i] }
+    out
+}
+
+/// Each part follows its length, so no two triples give the same message.
+priv fn tag(secret: [u8], credential_id: str, key_hash: str, key: str) -> str {
+    let m = std.bytes.Bytes.new()
+    for part in [credential_id.clone(), key_hash.clone(), key.clone()] {
+        m.push_u32_be(part.len().to_u32())
+        m.push_str(part)
+    }
+    std.enc.hex_32(std.crypto.hmac_sha256(secret, m))
+}
+
+priv fn digest(key: str, salt: [u8]) -> Option<str> {
+    let params = std.crypto.ScryptParams.new(14, 8, 1) catch { _ => return .None }
+    let out = std.crypto.scrypt(key, salt, params, 64) catch { _ => return .None }
+    .Some(std.enc.hex_str(out))
+}
+
+priv fn encode(key: str, salt: [u8]) -> str {
+    "scrypt$$16384$$8$$1$$${std.enc.hex_str(salt)}$$${digest(key, salt) ?? ""}"
+}
+
+priv fn matches(key: str, encoded: str) -> bool {
+    let parts = encoded.split("$")
+    if parts.len() != 6 || parts[0] != "scrypt" || parts[1] != "16384" || parts[2] != "8" || parts[3] != "1" { return false }
+    let salt = std.enc.hex_decode_vec(parts[4]) catch { _ => return false }
+    match digest(key, salt) {
+        .Some(actual) => std.crypto.ct_eq(actual, parts[5])
+        .None => false
+    }
+}

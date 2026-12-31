@@ -1,0 +1,199 @@
+/// Grafana Alerting's webhook: records each alert as one episode and opens or joins an incident
+/// for it. The integration authenticates with its own secret, before the body is read.
+namespace sre.signals
+
+priv const SOURCE: str = "grafana"
+priv const MAX_BODY: u64 = 524_288
+
+priv fn refuse(status: u16, code: str, request_id: str) -> http.Response {
+    let r = http.Response.json(status, sre.doc.object([
+        ("error", sre.doc.object([("code", sre.doc.text(code))])), ("request_id", sre.doc.text(request_id)), ("retryable", sre.doc.flag(status == 503)),
+    ]))
+    if status == 401 { r.with_header("WWW-Authenticate", "Bearer") } else { r }
+}
+
+@derive(sql.Row)
+priv struct Recorded {
+    episode_id: str, status: str, received_count: i64, incident_id: Option<str>, investigation_run_id: Option<str>
+    rule: str, service: str, severity: str, summary: str, starts_at: sre.time.Ts
+}
+
+struct Alert {
+    episode_id: str, fingerprint: str, starts_at: sre.time.Ts, rule: str, service: str, severity: str, status: str, summary: str
+    labels: std.json.Value, resolved_at: Option<sre.time.Ts>
+}
+
+priv fn authentic(req: http.Request) -> bool needs { sre.Runtime } {
+    let header = req.header("authorization") ?? ""
+    let space = header.find(" ") catch { _ => return false }
+    header[0..space].eq_ignore_ascii_case("bearer")
+        && std.crypto.ct_eq(header[space + 1..].trim(), sre.Runtime.setting("ALERT_INTAKE_GRAFANA_SECRET") ?? "")
+}
+
+/// The first `n` code points.
+priv fn head(s: str, n: u64) -> str { sre.incident.cut(s, n) }
+
+/// Grafana's instants: nanoseconds are cut to microseconds, and year 1 means unset.
+priv fn instant(v: std.json.Value, key: str) -> Option<sre.time.Ts> {
+    let s = sre.doc.str_at(v, key) ?? return .None
+    if s.starts_with("0001-") { return .None }
+    let dot = s.find(".") catch { _ => return (try sre.time.parse(s)).ok() }
+    let end = dot + 1
+    while end < s.len() && s.byte(end) >= '0' && s.byte(end) <= '9' { end += 1 }
+    (try sre.time.parse("${s[0..std.num.min(end, dot + 7)]}${s[end..]}")).ok()
+}
+
+/// A label or value as text: what is not text reads as Python printed it.
+priv fn shown(v: std.json.Value) -> str {
+    match v { .Str(s) => s.clone(), .Null => "None", .Bool(b) => if b { "True" } else { "False" }, _ => std.json.encode(v) }
+}
+
+priv fn labels_fit(alert: std.json.Value) -> bool {
+    let labels = sre.doc.object_at(alert, "labels")
+    let names = sre.doc.keys(labels)
+    if names.len() > 64 { return false }
+    for n in names { if !sre.json.sized(n, 0, 128) || !sre.json.sized(shown(sre.doc.get(labels, n) ?? .Null), 0, 1024) { return false } }
+    true
+}
+
+/// One Grafana alert, or `None` when it lacks what an episode needs.
+priv fn normalize(alert: std.json.Value) -> Option<Alert> {
+    let fingerprint = sre.doc.str_at(alert, "fingerprint") ?? ""
+    let status = sre.doc.str_at(alert, "status") ?? ""
+    let starts_at = instant(alert, "startsAt")?
+    if !sre.json.sized(fingerprint, 1, 128) || (status != "firing" && status != "resolved") { return .None }
+    let raw = sre.doc.object_at(alert, "labels")
+    let labels = std.json.object().finish()
+    for n in sre.doc.keys(raw) { sre.doc.set(mut labels, n, .Str(shown(sre.doc.get(raw, n) ?? .Null))) }
+    let rule = head(sre.doc.filled(labels, "alertname") ?? "grafana-alert", 200)
+    let service = head(sre.doc.filled(labels, "service_name") ?? sre.doc.filled(labels, "service") ?? "unknown", 200)
+    let severity = match (sre.doc.str_at(labels, "severity") ?? "").trim().lower() {
+        "critical" | "sev1" => "sev1"
+        "warning" | "sev2" => "sev2"
+        "sev4" => "sev4"
+        _ => "sev3"
+    }
+    let notes = sre.doc.object_at(alert, "annotations")
+    let parts: Vec<str> = []
+    for key in ["summary", "description"] {
+        let part = (sre.doc.str_at(notes, key) ?? "").trim().clone()
+        if !part.is_empty() { parts.push(part) }
+    }
+    let summary = if parts.is_empty() { "Grafana rule $rule is $status on $service." } else { std.text.join(parts, " ") }
+    let id = sre.json.sha256_text("$SOURCE\0$fingerprint\0${seconds(starts_at)}")
+    .Some(Alert {
+        episode_id: "alt-${slug_of(service)}-${id[0..16]}", fingerprint, starts_at, rule, service, severity, status: status.clone(), summary: head(summary, 2000),
+        labels, resolved_at: if status == "resolved" { instant(alert, "endsAt") } else { .None },
+    })
+}
+
+/// The service as an id part: runs of other characters become one hyphen.
+priv fn slug_of(service: str) -> str {
+    let out = ""
+    let lower = service.lower()
+    for i in 0..lower.len() {
+        let c = lower.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { std.text.push_scalar(mut out, c.to_u32()) } else if !out.ends_with("-") { out.push("-") }
+    }
+    let from: u64 = if out.starts_with("-") { 1 } else { 0 }
+    let to = if out.len() > from && out.ends_with("-") { out.len() - 1 } else { out.len() }
+    let kept = out[from..to].clone()
+    if kept.is_empty() { "service" } else { kept[0..std.num.min(24, kept.len())].clone() }
+}
+
+priv fn receive(req: http.Request, request_id: str) -> http.Response
+    needs { sql.Db, sre.Runtime, sre.Background, sre.incident.Flow, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !authentic(req) {
+        audit_rejection(request_id) catch { _ => std.sys.Stdio.eprintln("alert intake: the rejected delivery could not be audited") }
+        return refuse(401, "authentication_failed", request_id)
+    }
+    if req.body_bytes().len() > MAX_BODY { return refuse(413, "payload_too_large", request_id) }
+    let raw = sre.json.parse(req.body_bytes()) ?? .Null
+    if !(sre.doc.get(raw, "alerts") is .Some(.List(_))) { return refuse(422, "invalid_payload", request_id) }
+    let alerts = sre.doc.items_at(raw, "alerts")
+    if alerts.len() > 100 || alerts.any({ a => !labels_fit(a) }) { return refuse(413, "payload_too_large", request_id) }
+    let group = sre.doc.str_at(raw, "groupKey")
+    try {
+        let rows: Vec<Recorded> = []
+        for a in alerts { if normalize(a) is .Some(alert) { rows.push(store(alert, group)?) } }
+        let operator = operator()?
+        if operator is .None { std.sys.Stdio.eprintln("alert intake: no active operator; episodes recorded only") }
+        if operator is .Some(who) {
+            for r in mut rows {
+                if r.status != "firing" { continue }
+                match r.incident_id {
+                    .None => open_or_join(mut r, who)?
+                    // A redelivery hands off a run still pending again; the claim converges.
+                    .Some(incident_id) => if r.investigation_run_id is .Some(run_id) {
+                        sre.Background.submit(.Dispatch { incident_id: incident_id.clone(), run_id: run_id.clone() })
+                    }
+                }
+            }
+        }
+        let shown = rows.map({ r => sre.doc.object([
+            ("episode_id", sre.doc.text(r.episode_id)), ("status", sre.doc.text(r.status)), ("received_count", sre.doc.int(r.received_count)), ("incident_id", sre.doc.opt(r.incident_id)),
+        ]) })
+        http.Response.json(200, sre.doc.object([("request_id", sre.doc.text(request_id)), ("episodes", sre.doc.list(shown))]))
+    } catch { e => {
+        std.sys.Stdio.eprintln("alert intake: storage failed: $e")
+        refuse(503, "storage_unavailable", request_id)
+    } }
+}
+
+priv fn audit_rejection(request_id: str) needs { sql.Db, sre.Runtime, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    sre.gate.append(sre.gate.Event {
+        event_id: sre.gate.new_id()?, occurred_at: sre.time.now(), operation: "credentials.authenticate", action: "authenticate", stage: "authentication",
+        outcome: "error", reason: .Some("authentication_failed"), status: 401, latency_ms: 0, correlation: sre.gate.correlation(request_id, []),
+    })?
+}
+
+priv fn store(a: Alert, group: Option<str>) -> Recorded needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = sre.time.now()
+    let labels = std.json.encode(a.labels)
+    sql"INSERT INTO incident.alert_episodes (episode_id, source, fingerprint, starts_at, rule, service, severity, status, summary, labels, group_key, received_count, first_received_at, last_received_at, resolved_at) VALUES (${a.episode_id}, $SOURCE, ${a.fingerprint}, ${a.starts_at}, ${a.rule}, ${a.service}, ${a.severity}, ${a.status}, ${a.summary}, $labels, $group, 1, $now, $now, ${a.resolved_at}) ON CONFLICT (source, fingerprint, starts_at) DO UPDATE SET received_count = alert_episodes.received_count + 1, last_received_at = EXCLUDED.last_received_at, status = CASE WHEN alert_episodes.status = 'resolved' THEN 'resolved' ELSE EXCLUDED.status END, resolved_at = COALESCE(alert_episodes.resolved_at, EXCLUDED.resolved_at) RETURNING episode_id, status, received_count, incident_id, investigation_run_id, rule, service, severity, summary, starts_at".returning_one<Recorded>()?
+}
+
+/// The active person the integration acts for. Unset means the default operator; empty, none.
+priv fn operator() -> Option<sre.gate.Principal> needs { sql.Db, sre.Runtime } fails { sql.Error } {
+    let id = sre.Runtime.setting("ALERT_INTAKE_PRINCIPAL_ID") ?? return .None
+    let found = sre.gate.find_principal(id)?
+    if found is .Some(p) && p.status == "active" { .Some(p.clone()) } else { .None }
+}
+
+/// Joins the oldest incident still open for the service, or declares one. Every input comes from
+/// the stored episode, so a redelivery after a crash replays the same command.
+priv fn open_or_join(mut r: Recorded, who: sre.gate.Principal)
+    needs { sql.Db, sre.Background, sre.incident.Flow, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    let target = sql"SELECT incident_id FROM incident.incidents WHERE state->'alert'->>'service' = ${r.service} AND state->>'state' IN ('active', 'investigating', 'mitigating', 'verifying') ORDER BY created_at LIMIT 1".scalar_opt<str>()?
+    let command = sre.triage.Command { alert_id: r.episode_id.clone(), operation: "triage_link", expected_version: 1, key: "grafana-intake:${r.episode_id}", responsible_system: .Some(SOURCE.clone()) }
+    if target is .Some(id) {
+        command.reason = .Some("Grafana rule ${r.rule} on ${r.service} joins open incident.")
+        command.target = .Some(id.clone())
+    } else {
+        command.operation = "triage_declare"
+        command.reason = .Some("Grafana rule ${r.rule} fired on ${r.service}.")
+        command.severity = .Some(r.severity.clone())
+        command.impact = .Some("Grafana rule ${r.rule} is firing on ${r.service}.")
+        command.alert_context = .Some(sre.doc.object([
+            ("service", sre.doc.text(r.service)), ("summary", sre.doc.text(r.summary)), ("observed_at", sre.doc.text(seconds(r.starts_at))),
+            ("source", sre.doc.text(SOURCE)), ("severity", sre.doc.text(r.severity)),
+        ]))
+    }
+    let done = sre.triage.run(who, command) catch {
+        sre.triage.Denied { code, .. } => {
+            // The episode stays in the inbox without an incident; the operator decides.
+            std.sys.Stdio.eprintln("alert intake: ${r.episode_id} not opened: $code")
+            return
+        }
+        e => fail e
+    }
+    let _ = sql"UPDATE incident.alert_episodes SET incident_id = ${done.incident_id}, investigation_run_id = ${done.investigation_run_id} WHERE episode_id = ${r.episode_id}".exec()?
+    r.incident_id = done.incident_id.clone()
+    if done.incident_id is .Some(incident_id) && done.investigation_run_id is .Some(run_id) {
+        sre.Background.submit(.Dispatch { incident_id: incident_id.clone(), run_id: run_id.clone() })
+    }
+}
+
+test "a slug keeps letters and digits and cuts at 24" {
+    assert slug_of("Checkout API!!") == "checkout-api" && slug_of("***") == "service"
+}

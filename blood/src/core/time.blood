@@ -1,0 +1,119 @@
+/// Database instants, printed the way the contract publishes them.
+namespace sre.time
+
+/// Microseconds since the Unix epoch, UTC.
+@derive(Copy, Eq, Ord, Show)
+pub struct Ts { pub micros: i64 }
+
+pub fn now() -> Ts needs { std.sys.Clock } { Ts { micros: std.time.wall_ns() / 1000 } }
+
+/// `2026-12-31T19:52:39.123456Z`: six fraction digits, or none for a whole second.
+pub fn Ts.iso(t: Ts) -> str { stamp(t, "Z") }
+
+/// The same with `+00:00`, for the fields Python printed with `isoformat()`.
+pub fn Ts.isoformat(t: Ts) -> str { stamp(t, "+00:00") }
+
+priv fn stamp(t: Ts, zone: str) -> str {
+    let whole = pg.Timestamptz.from_micros(t.micros - std.i64.rem_floor(t.micros, 1_000_000)).to_text()
+    let out = whole[0..19].clone()
+    let us = std.i64.rem_floor(t.micros, 1_000_000)
+    if us > 0 {
+        let digits = "${us + 1_000_000}"
+        out.push(".")
+        out.push(digits[1..])
+    }
+    out.push(zone)
+    out
+}
+
+/// An instant as its sender wrote it: `text` keeps the sender's offset, `at` is the same in UTC.
+pub struct Zoned { pub at: Ts, pub text: str }
+
+/// An ISO 8601 instant with an explicit zone; anything else is invalid.
+pub fn parse(s: str) -> Ts fails { sre.json.Invalid } { zoned(s)?.at }
+
+/// Seconds, their fraction and the colon of the offset may be missing; digits past the
+/// microsecond are dropped.
+pub fn zoned(s: str) -> Zoned fails { sre.json.Invalid } {
+    let b: [u8] = s
+    if b.len() < 17 || !(b[10] == 'T' || b[10] == 't' || b[10] == ' ' || b[10] == '_') || b[13] != ':' { fail sre.json.Invalid {} }
+    let at: u64 = 16
+    let second = "00"
+    if b[at] == ':' {
+        if b.len() < 20 || !digits(b, 17, 19) { fail sre.json.Invalid {} }
+        second = s[17..19].clone()
+        at = 19
+    }
+    let fraction = ""
+    if at > 16 && (b[at] == '.' || b[at] == ',') {
+        let from = at + 1
+        at = from
+        while at < b.len() && b[at] >= '0' && b[at] <= '9' { at += 1 }
+        if at == from || at == b.len() { fail sre.json.Invalid {} }
+        fraction = s[from..std.num.min(at, from + 6)].clone()
+        while fraction.len() < 6 { fraction.push("0") }
+    }
+    let zone = "Z"
+    if b[at] == '+' || b[at] == '-' {
+        let colon: u64 = if b.len() == at + 6 && b[at + 3] == ':' { 1 } else { 0 }
+        if b.len() != at + 5 + colon || !digits(b, at + 1, at + 3) || !digits(b, at + 3 + colon, at + 5 + colon) { fail sre.json.Invalid {} }
+        let offset = "${s[at + 1..at + 3]}:${s[at + 3 + colon..]}"
+        if offset != "00:00" { zone = "${s[at..at + 1]}$offset" }
+    } else if !(b[at] == 'Z' || b[at] == 'z') || b.len() != at + 1 { fail sre.json.Invalid {} }
+    let text = "${s[0..10]}T${s[11..16]}:$second"
+    if fraction != "" && fraction != "000000" { text.push(".$fraction") }
+    text.push(zone)
+    let t = pg.Timestamptz.parse(text) catch { _ => fail sre.json.Invalid {} }
+    Zoned { at: Ts { micros: t.micros }, text }
+}
+
+priv fn digits(b: [u8], from: u64, to: u64) -> bool {
+    for i in from..to { if b[i] < '0' || b[i] > '9' { return false } }
+    true
+}
+
+test "an instant keeps its sender's offset, and needs one" {
+    assert zoned("2027-01-01 00:00:00.5-0530")?.text == "2027-01-01T00:00:00.500000-05:30"
+    assert zoned("2027-01-01T00:00z")?.text == "2027-01-01T00:00:00Z"
+    assert zoned("2027-01-01T00:00:00.1234567-00:00")?.text == "2027-01-01T00:00:00.123456Z"
+    for bad in ["2027-01-01T00:00:00", "2027-01-01T00:00:00+02", "2027-02-30T00:00:00Z", "2027-01-01T24:00:00Z", "2027-01-01T00:00:00.Z", "2027-01-01T00:00:00+24:00", "2027-01-01", "é027-01-01T00:00:00Z", "2027-01-01T00:00:00+02:00:30", "2027-01-01T00:0é:00Z"] {
+        assert (try zoned(bad)).is_err()
+    }
+}
+
+pub fn Ts.plus_seconds(t: Ts, s: i64) -> Ts { Ts { micros: t.micros + s * 1_000_000 } }
+
+impl sql.FromVal for Ts {
+    fn from_val(v: sql.Val) -> Ts fails { sql.Error } {
+        let .Some(s) = v.as_str() else { fail sql.Error.Decode }
+        let t = pg.Timestamptz.parse(s.to_owned()) catch { _ => fail sql.Error.Decode }
+        Ts { micros: t.micros }
+    }
+}
+
+impl sql.ToVal for Ts {
+    fn to_val(t: Ts) -> sql.Val fails { sql.Error } { sql.text(t.iso()) }
+}
+
+test "an instant keeps six digits, and none for a whole second" {
+    assert parse("2026-12-31T19:52:39.120000Z")?.iso() == "2026-12-31T19:52:39.120000Z"
+    assert parse("2026-12-31T14:52:39-05:00")?.iso() == "2026-12-31T19:52:39Z"
+    assert parse("2026-12-31T19:52:39.000007Z")?.isoformat() == "2026-12-31T19:52:39.000007+00:00"
+}
+
+impl sql.Param for Ts {
+    fn write_sql(t: Ts, mut b: sql.QueryBuilder) { b.push_to_val(t) }
+}
+
+impl std.Json for Ts {
+    fn to_json(t: Ts, mut out: [u8], mut at: u64) { std.Json.to_json(t.iso(), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Ts fails { std.json.Bad } { Ts.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Ts fails { std.json.Bad } {
+        let start = at
+        let s = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        parse(s) catch { _ => fail std.json.Bad { at: start, field: .None, expected: "an RFC 3339 instant", found: std.json.Token.Missing } }
+    }
+    fn absent() -> Ts fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "an RFC 3339 instant", found: std.json.Token.Missing }
+    }
+}

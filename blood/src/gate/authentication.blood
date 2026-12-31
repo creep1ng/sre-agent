@@ -1,0 +1,94 @@
+/// The one reading of a bearer credential, for every governed route.
+namespace sre.gate
+
+@derive(Eq, Show)
+pub struct Principal {
+    pub principal_id: str
+    pub kind: str
+    pub display_name: str
+    pub status: str
+}
+
+/// Who is calling, and with which credential.
+pub struct Caller {
+    pub principal: Principal
+    pub credential_id: str
+    pub authenticated_at: sre.time.Ts
+}
+
+@derive(sql.Row)
+priv struct CredentialRow {
+    credential_id: str
+    key_hash: str
+    credential_status: str
+    expires_at: Option<sre.time.Ts>
+    principal_id: str
+    kind: str
+    display_name: str
+    status: str
+}
+
+/// The key of an `Authorization: Bearer <key>` header, or `None` for anything else.
+pub fn bearer_key(req: http.Request) -> Option<str> {
+    let header = req.header("authorization") ?? ""
+    let space = header.find(" ") catch { _ => return .None }
+    if !header[0..space].eq_ignore_ascii_case("bearer") { return .None }
+    let key = header[space + 1..].clone()
+    if sre.vocabulary.is_api_key(key) { .Some(key) } else { .None }
+}
+
+/// The caller a valid credential names, its principal active or not. An unknown, revoked or
+/// expired credential gives `None`.
+///
+/// A key this process verified before is accepted on the rows just read. Any other key runs
+/// scrypt while no connection is held, and its rows are read again before it is accepted, so a
+/// revocation committed during the wait applies to it.
+pub fn authenticate(key: str) -> Option<Caller>
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sql.Error } {
+    let at = sre.time.now()
+    let prefixes: Vec<str> = []
+    for n in 4u64..=16 { prefixes.push(key[0..n].clone()) }
+    let rows = usable(sql"c.prefix IN ${sql.list(prefixes)}")?
+    for row in rows {
+        if sre.Runtime.key_verified(row.credential_id, row.key_hash, key) { return .Some(caller(row, at)) }
+    }
+    for row in rows {
+        if sre.Runtime.scrypt_matches(key, row.key_hash) {
+            for again in usable(sql"c.credential_id = ${row.credential_id}")? {
+                sre.Runtime.remember_key(row.credential_id, row.key_hash, key)
+                return .Some(caller(again, at))
+            }
+        }
+    }
+    .None
+}
+
+priv fn usable(condition: sql.Query) -> Vec<CredentialRow> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let rows = sql"SELECT c.credential_id, c.key_hash, c.status AS credential_status, c.expires_at, p.principal_id, p.kind, p.display_name, p.status FROM credentials c JOIN principals p ON p.principal_id = c.principal_id WHERE $condition".query_as<CredentialRow>()?
+    let at = sre.time.now()
+    rows.retain { r => r.credential_status == "active" && (r.expires_at is .None || (r.expires_at ?? at) > at) }
+    rows
+}
+
+priv fn caller(row: CredentialRow, at: sre.time.Ts) -> Caller {
+    Caller {
+        principal: Principal {
+            principal_id: row.principal_id.clone(),
+            kind: row.kind.clone(),
+            display_name: row.display_name.clone(),
+            status: row.status.clone(),
+        },
+        credential_id: row.credential_id.clone(),
+        authenticated_at: at,
+    }
+}
+
+@derive(sql.Row)
+priv struct PrincipalRow { principal_id: str, kind: str, display_name: str, status: str }
+
+pub fn find_principal(id: str) -> Option<Principal> needs { sql.Db } fails { sql.Error } {
+    match sql"SELECT principal_id, kind, display_name, status FROM principals WHERE principal_id = $id".query_opt<PrincipalRow>()? {
+        .Some(r) => .Some(Principal { principal_id: r.principal_id.clone(), kind: r.kind.clone(), display_name: r.display_name.clone(), status: r.status.clone() })
+        .None => .None
+    }
+}

@@ -1,0 +1,71 @@
+/// The daily digest: what was decided without writing to the person.
+///
+/// Each one covers the decisions since the previous digest, or the last day, and opens with how
+/// many events were decided and how many of them were messages. A period without events sends none.
+namespace sre.chat
+
+priv const MAX_LINES: u64 = 15
+
+@derive(sql.Row)
+priv struct Totals { events: i64, messages: i64 }
+
+@derive(sql.Row)
+priv struct Decided { decision: str, title: str, reason: str, times: i64 }
+
+priv fn totals(since: sre.time.Ts, until: sre.time.Ts) -> Totals needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) AS events, count(*) FILTER (WHERE decision = 'interrupt') AS messages FROM incident.event_decisions WHERE decided_at >= $since AND decided_at < $until".query_one<Totals>()?
+}
+
+/// Queues the digest of the decisions up to `until`; false when there is nothing to tell.
+priv fn queue_digest(until: Moment, zone: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let previous = sql"SELECT max(CAST(payload ->> 'until' AS timestamptz)) FROM incident.chat_outbox WHERE kind = 'daily_digest'".scalar_opt<sre.time.Ts>()?
+            let since = match previous { .Some(at) => at_utc(at), .None => until.minus_a_day() }
+            if (previous is .Some(at) && at >= until.at) || totals(since.at, until.at)?.events == 0 { false } else {
+                let o = std.json.object()
+                o.push("since", .Str(since.isoformat()))
+                o.push("until", .Str(until.isoformat()))
+                o.push("timezone", .Str(zone.clone()))
+                let payload = std.json.encode(o.finish())
+                let key = "daily_digest:${until.isoformat()}"
+                let _ = sql"INSERT INTO incident.chat_outbox (chat_id, kind, dedup_key, payload) SELECT chat_id, 'daily_digest', $key, $payload::jsonb FROM incident.chat_links ON CONFLICT (chat_id, dedup_key) DO NOTHING".exec()?
+                true
+            }
+        }
+    }?
+}
+
+priv fn plural(n: i64, word: str) -> str { "$n $word${if n == 1 { "" } else { "s" }}" }
+
+priv fn render_digest(payload: std.json.Value) -> str needs { sql.Db, std.sys.Fs } fails { Broken, sql.Error } {
+    let name = match payload.get_view("timezone") { .Some(.Str(s)) if !s.is_empty() => s.clone(), _ => "UTC" }
+    let z = zone(name)?
+    let since = instant(need(payload, "since")?)?
+    let until = instant(need(payload, "until")?)?
+    let t = totals(since, until)?
+    let out: Vec<str> = [
+        "Resumen: ${plural(t.events, "evento")}, ${plural(t.messages, "mensaje")}.",
+        "Del ${day_hour(local_time(z, since))} al ${day_hour(local_time(z, until))} ($name).",
+    ]
+    let rows = sql"SELECT decision, title, reason, count(*) AS times FROM incident.event_decisions WHERE decided_at >= $since AND decided_at < $until AND decision IN ('interrupt', 'digest') GROUP BY decision, title, reason ORDER BY decision DESC, min(decided_at)".query_as<Decided>()?
+    let heading = ""
+    for i in 0..std.num.min(rows.len(), MAX_LINES) {
+        let row = rows[i].clone()
+        if row.decision != heading {
+            heading = row.decision.clone()
+            out.push(if heading == "interrupt" { "Te escribí:" } else { "Sin escribirte:" })
+        }
+        let repeated = if row.times > 1 { " (×${row.times})" } else { "" }
+        out.push("• ${row.title}$repeated — ${row.reason}")
+    }
+    if rows.len() > MAX_LINES { out.push("… y ${rows.len() - MAX_LINES} más en GET /v1/event-decisions.") }
+    if rows.is_empty() { out.push("Nada que contar: todo lo demás quedó registrado sin avisarte.") }
+    std.text.join(out, "\n")
+}
+
+/// An instant a payload or a decision document holds.
+priv fn instant(v: std.json.Value) -> sre.time.Ts fails { Broken } {
+    let .Str(s) = v else { fail Broken { kind: "TypeError" } }
+    match moment(s) { .Some(m) => m.at, .None => fail Broken { kind: "ValueError" } }
+}

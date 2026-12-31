@@ -1,0 +1,127 @@
+/// The one MCP server the gateway may call: a fixed endpoint, the gateway's own token, one
+/// session per process. It never lists tools and sends one `tools/call` per call.
+namespace sre.mcp
+
+/// The process's session with the MCP server.
+pub shareable service Session {
+    fn id() -> str
+    fn keep_id(id: str)
+    fn is_ready() -> bool
+    fn set_ready()
+    /// Waits for the turn to initialize; false when `wait_ms` passed first.
+    fn enter(wait_ms: u64) -> bool
+    fn leave()
+}
+
+priv struct State { id: str, ready: bool }
+
+pub layer Session.Live: Session {
+    let state: std.sync.Mutex<State> = std.sync.Mutex.new(State { id: "", ready: false })
+    let turn: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn id() -> str { state.with { mut s => s.id.clone() } }
+    fn keep_id(id: str) { state.with { mut s => s.id = id.clone() } }
+    fn is_ready() -> bool { state.with { mut s => s.ready } }
+    fn set_ready() { state.with { mut s => s.ready = true } }
+    fn enter(wait_ms: u64) -> bool { turn.acquire_timeout(1, std.time.millis(wait_ms.to_i64())) }
+    fn leave() { turn.release(1) }
+}
+
+/// Why a tool call gave no result. The reason of an invalid answer is only for the log.
+pub enum CallFailure { TimedOut, Unavailable, Invalid(str) }
+
+/// Bounds a whole tool call, starting the session included.
+priv const TIMEOUT_MS: u64 = 30_000
+
+pub fn token() -> Option<str> needs { sre.Runtime } {
+    let own = sre.Runtime.setting("GRAFANA_MCP_TOKEN")
+    if own is .Some(_) { own } else { sre.Runtime.setting("MCP_GRAFANA_SERVER_TOKEN") }
+}
+
+/// Milliseconds left of a call that started at `started`.
+priv fn left(started: u64) -> u64 needs { std.sys.Clock } fails { CallFailure } {
+    let spent = (std.sys.Clock.now() - started) / 1_000_000
+    if spent >= TIMEOUT_MS { fail .TimedOut }
+    TIMEOUT_MS - spent
+}
+
+/// Calls one tool and gives the server's whole answer.
+pub fn call_tool(name: str, arguments: std.json.Value) -> std.json.Value
+    needs { http.Client, sre.Runtime, Session, std.sys.Clock, std.sys.Random } fails { CallFailure } {
+    let started = std.sys.Clock.now()
+    if !Session.is_ready() {
+        if !Session.enter(TIMEOUT_MS) { fail .TimedOut }
+        defer Session.leave()
+        if !Session.is_ready() { initialize(started)? }
+    }
+    let params = std.json.object()
+    params.push("name", .Str(name.clone()))
+    params.push("arguments", arguments)
+    post(rpc("tools/call", params.finish(), true)?, left(started)?)?
+}
+
+priv fn initialize(started: u64)
+    needs { http.Client, sre.Runtime, Session, std.sys.Clock, std.sys.Random } fails { CallFailure } {
+    let params = sre.json.parse(r#"{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"sre-agent-gateway","version":"1"}}"#) ?? std.json.Value.Null
+    let answer = post(rpc("initialize", params, true)?, left(started)?)?
+    if sre.json.member(answer, "error") is .Some(_) { fail .Invalid("mcp_rpc_error") }
+    if !sre.responses.is_text(sre.json.member(answer, "jsonrpc"), "2.0") || !sre.responses.is_object(sre.json.member(answer, "result")) {
+        fail .Invalid("mcp_initialization_invalid")
+    }
+    let _ = post(rpc("notifications/initialized", std.json.object().finish(), false)?, left(started)?)?
+    Session.set_ready()
+}
+
+/// A JSON-RPC message; a notification has no id.
+priv fn rpc(method: str, params: std.json.Value, answered: bool) -> str needs { std.sys.Random } fails { CallFailure } {
+    let o = std.json.object()
+    o.push("jsonrpc", .Str("2.0"))
+    if answered {
+        let id = std.Uuid.v4() catch { _ => fail .Unavailable }
+        o.push("id", .Str(id.text()))
+    }
+    o.push("method", .Str(method.clone()))
+    o.push("params", params)
+    std.json.encode(o.finish())
+}
+
+/// Sends one message; an empty answer reads as null.
+priv fn post(body: str, total_ms: u64) -> std.json.Value
+    needs { http.Client, sre.Runtime, Session } fails { CallFailure } {
+    let req = try {
+        let r = http.ClientRequest.post(sre.Runtime.setting("GRAFANA_MCP_ENDPOINT") ?? "").with_json_body(body)
+            .with_header("Authorization", "Bearer ${token() ?? ""}")?
+        r = r.with_header("Accept", "application/json, text/event-stream")?
+        let session = Session.id()
+        if !session.is_empty() { r = r.with_header("Mcp-Session-Id", session)? }
+        r
+    } catch { _ => fail .Unavailable }
+    let answer = sre.responses.send(move req, TIMEOUT_MS, total_ms) catch {
+        sre.responses.Unreachable.TimedOut => fail .TimedOut
+        sre.responses.Unreachable.Unavailable => fail .Unavailable
+    }
+    if !answer.is_ok() { fail .Unavailable }
+    if answer.header("Mcp-Session-Id") is .Some(id) && !id.is_empty() { Session.keep_id(id) }
+    let text = std.text.from_utf8_lossy(answer.bytes())
+    if text.trim().is_empty() { return .Null }
+    let payload = first_data_line(text) ?? text
+    sre.responses.loose_json(std.bytes.of_str(payload), "null") ?? fail .Invalid("mcp_rpc_response_invalid")
+}
+
+/// What follows `data:` on the first such line of an event stream; `None` for plain JSON.
+priv fn first_data_line(text: str) -> Option<str> {
+    let line = ""
+    for c in text.chars() {
+        let u: u32 = c
+        if u == 10 || u == 13 || u == 11 || u == 12 || (u >= 28 && u <= 30) || u == 133 || u == 8232 || u == 8233 {
+            if line.starts_with("data:") { return .Some(line[5..].clone()) }
+            line = ""
+        } else { std.text.push_char(mut line, c) }
+    }
+    if line.starts_with("data:") { .Some(line[5..].clone()) } else { .None }
+}
+
+test "an event stream gives its first data line" {
+    assert first_data_line("event: message\r\ndata: {\"a\":1}\r\n\r\ndata: 2\n") == .Some(" {\"a\":1}")
+    assert first_data_line("{\"a\": \"data:\"}") is .None
+}

@@ -1,0 +1,241 @@
+/// The incident's name in a chat: the investigator's short title once a hypothesis has one, else
+/// the alert's own words. The title is untrusted model output, so it is checked at every read:
+/// plain text on one line, hidden characters stripped, at most 60 characters.
+namespace sre.chat
+
+priv const MAX_TITLE: u64 = 60
+
+/// Whitespace as Unicode counts it, line breaks and information separators included.
+priv fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 0x85 || c == 0xA0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn is_line_break(c: u32) -> bool {
+    (c >= 10 && c <= 13) || (c >= 28 && c <= 30) || c == 0x85 || c == 0x2028 || c == 0x2029
+}
+
+/// C0 and C1 controls, zero-width characters and bidirectional overrides.
+priv fn is_hidden(c: u32) -> bool {
+    c < 32 || (c >= 0x7F && c <= 0x9F) || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x2064) || (c >= 0x2066 && c <= 0x2069) || c == 0xFEFF
+}
+
+/// `s` without whitespace at either end.
+priv fn trimmed(s: str) -> str {
+    let start: u64 = s.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let size = std.text.from_scalar(c).len()
+        if !is_space(c) {
+            if start > at { start = at }
+            end = at + size
+        }
+        at += size
+    }
+    if end == 0 { "" } else { s[start..end].clone() }
+}
+
+/// The lines of `s`, a break at its end adding none.
+priv fn lines_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    let open = false
+    let after_return = false
+    for c in s.chars() {
+        let u: u32 = c
+        if u == 10 && after_return { after_return = false; continue }
+        after_return = u == 13
+        if is_line_break(u) {
+            out.push(line)
+            line = ""
+            open = false
+        } else {
+            std.text.push_scalar(mut line, u)
+            open = true
+        }
+    }
+    if open { out.push(line) }
+    out
+}
+
+/// The first `n` characters of `s`, and whether there were more.
+priv fn head(s: str, n: u64) -> (str, bool) {
+    let out = ""
+    let count: u64 = 0
+    for c in s.chars() {
+        if count == n { return (out, true) }
+        std.text.push_scalar(mut out, c)
+        count += 1
+    }
+    (out, false)
+}
+
+/// The title as shown, or `None` when it is not one: several lines, empty or long.
+priv fn clean_title(value: str) -> Option<str> {
+    for c in trimmed(value).chars() { if is_line_break(c) { return .None } }
+    let out = ""
+    let gap = false
+    for c in value.chars() {
+        let u: u32 = c
+        if is_hidden(u) { continue }
+        if is_space(u) { gap = true; continue }
+        if gap && !out.is_empty() { out.push(" ") }
+        gap = false
+        std.text.push_scalar(mut out, u)
+    }
+    if sre.json.sized(out, 1, MAX_TITLE) { .Some(out) } else { .None }
+}
+
+/// The latest hypothesis's title: a later hypothesis renames the incident, or unnames it.
+priv fn title_of(state: std.json.Value) -> Option<str> {
+    let .Some(.List(hypotheses)) = state.get_view("hypotheses") else { return .None }
+    if hypotheses.len() == 0 { return .None }
+    let last = hypotheses.get(hypotheses.len() - 1)
+    if last.get_view("title") is .Some(.Str(title)) { clean_title(title) } else { .None }
+}
+
+/// The investigator's title, else the alert's words in the chat's language.
+priv fn incident_title(state: std.json.Value) -> Option<str> fails { Broken } {
+    if title_of(state) is .Some(title) { return .Some(title) }
+    let alert = sre.json.member(state, "alert") ?? std.json.Value.Null
+    let .Some(.Str(summary)) = sre.json.member(alert, "summary") else { return .None }
+    if summary.is_empty() { return .None }
+    if measured(summary, "% of spans failed over the last ", "%)") is .Some((service, value, threshold)) {
+        return .Some("Errores en $service (${whole(value)?} % de spans, umbral ${whole(threshold)?} %)")
+    }
+    if measured(summary, "ms over the last ", "ms)") is .Some((service, value, threshold)) {
+        return .Some("Lentitud en $service (p95 de ${whole(value)?} ms, umbral ${whole(threshold)?} ms)")
+    }
+    let sentence = first_sentence(summary)
+    while sentence.ends_with(".") { sentence = sentence[0..sentence.len() - 1].clone() }
+    if sentence.is_empty() { return .None }
+    let first = head(sentence, 1).0
+    .Some("${std.text.upper(first)}${sentence[first.len()..]}")
+}
+
+priv fn skip_spaces(s: str, at: u64) -> u64 {
+    let i = at
+    for c in s[at..].chars() {
+        if !is_space(c) { break }
+        i += std.text.from_scalar(c).len()
+    }
+    i
+}
+
+/// The digits and points at `at`, and where they end; `None` when there are none.
+priv fn figure(s: str, at: u64) -> Option<(str, u64)> {
+    let end = at
+    while end < s.len() && ((s.byte(end) >= '0' && s.byte(end) <= '9') || s.byte(end) == '.') { end += 1 }
+    if end == at { .None } else { .Some((s[at..end].clone(), end)) }
+}
+
+/// Where `s` holds `words` at `at`, whatever their case: the end of them.
+priv fn after(s: str, at: u64, words: str) -> Option<u64> {
+    if at + words.len() > s.len() || !s.is_char_boundary(at + words.len()) { return .None }
+    if s[at..at + words.len()].eq_ignore_ascii_case(words) { .Some(at + words.len()) } else { .None }
+}
+
+/// Service, value and threshold of a Grafana summary such as
+/// `checkout: 62.5% of spans failed over the last 5m (threshold 5%)`; the latency one says
+/// `p95 of server spans is` before its value.
+priv fn measured(s: str, unit: str, close: str) -> Option<(str, str, str)> {
+    let latency = unit.starts_with("ms")
+    for colon in 1..s.len() {
+        if s.byte(colon) == ':' {
+            let service = s[0..colon].clone()
+            for c in service.chars() { if is_space(c) { return .None } }
+            let at = skip_spaces(s, colon + 1)
+            if latency {
+                let .Some(next) = after(s, at, "p95 of server spans is ") else { continue }
+                at = next
+            }
+            let .Some((value, value_end)) = figure(s, at) else { continue }
+            let .Some(over) = after(s, skip_spaces(s, value_end), unit) else { continue }
+            if threshold_after(s, over, close) is .Some(threshold) { return .Some((service, value, threshold)) }
+        }
+    }
+    .None
+}
+
+/// The figure of the first `(threshold <n><close>` on the same line, one character or more on.
+priv fn threshold_after(s: str, from: u64, close: str) -> Option<str> {
+    let at = from
+    while at < s.len() && s.byte(at) != '\n' {
+        if at > from && after(s, at, "(threshold ") is .Some(start) {
+            if figure(s, start) is .Some((value, end)) && after(s, skip_spaces(s, end), close) is .Some(_) { return .Some(value) }
+        }
+        at += 1
+        while at < s.len() && !s.is_char_boundary(at) { at += 1 }
+    }
+    .None
+}
+
+/// A figure without decimals, a half going to the even neighbour.
+priv fn whole(figure: str) -> str fails { Broken } {
+    let text = if figure.ends_with(".") { "${figure}0" } else { figure.clone() }
+    if figure == "." { fail Broken { kind: "ValueError" } }
+    if text.starts_with(".") { text = "0$text" }
+    let x = std.num.parse_f64(text) catch { _ => fail Broken { kind: "ValueError" } }
+    let n = x.to_i64()
+    let rest = x - n.to_f64()
+    if rest > 0.5 || (rest == 0.5 && n % 2 != 0) { "${n + 1}" } else { "$n" }
+}
+
+/// Up to the first `.`, `!` or `?` that ends a sentence on the first line; else all of it.
+priv fn first_sentence(s: str) -> str {
+    let i: u64 = 0
+    for c in s.chars() {
+        let u: u32 = c
+        if u == 10 { break }
+        let end = i + std.text.from_scalar(u).len()
+        if i > 0 && (u == '.' || u == '!' || u == '?') && (end == s.len() || skip_spaces(s, end) > end) { return s[0..end].clone() }
+        i = end
+    }
+    s.clone()
+}
+
+/// Where the text after a `**Label:** ` at the start of `s` begins.
+priv fn label_end(s: str) -> Option<u64> {
+    let .Some(start) = after(s, skip_spaces(s, 0), "**") else { return .None }
+    let star = s.find_from("*", start) catch { _ => return .None }
+    let label = s[start..star].clone()
+    if label.contains("\n") || !label.ends_with(":") || !sre.json.sized(label, 2, 41) { return .None }
+    let .Some(end) = after(s, star, "**") else { return .None }
+    .Some(skip_spaces(s, end))
+}
+
+/// The cause of a statement in labelled lines, without markup; a plain statement as is.
+priv fn cause_of(statement: str) -> str {
+    if label_end(statement) is .None { return statement.clone() }
+    let first = lines_of(trimmed(statement))[0].clone()
+    first[(label_end(first) ?? 0)..].clone().replace("**", "")
+}
+
+priv fn named(summary: str) -> str fails { Broken } {
+    let alert = std.json.object()
+    alert.push("summary", .Str(summary.clone()))
+    let state = std.json.object()
+    state.push("alert", alert.finish())
+    incident_title(state.finish())? ?? ""
+}
+
+test "the alert's words name the incident in the chat's language" {
+    assert named("checkout: 62.5% of spans failed over the last 5m (threshold 5%). Evidence: x")? == "Errores en checkout (62 % de spans, umbral 5 %)"
+    assert named("a:b:  P95 of server spans is 1200.51 ms over the last 5m (threshold 750. ms)")? == "Lentitud en a:b (p95 de 1201 ms, umbral 750 ms)"
+    assert named("élan stopped. Then more.")? == "Élan stopped"
+    assert named("v1.2 is out... now")? == "V1.2 is out"
+    assert named("no end")? == "No end"
+}
+
+test "a title is one short line without hidden characters" {
+    assert clean_title(" Fallan\u{200b} los   cobros \n") == .Some("Fallan los cobros")
+    assert clean_title("a\nb") is .None && clean_title("") is .None && clean_title("\u{200b}") is .None
+    assert clean_title(std.text.repeat("x", 61)) is .None
+}
+
+test "a labelled statement gives its first line" {
+    assert cause_of("**Causa:** el pago **falla**\n**Evidencia:** x") == "el pago falla"
+    assert cause_of("sin **marca**\notra") == "sin **marca**\notra"
+}

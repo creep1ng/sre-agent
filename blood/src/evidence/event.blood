@@ -1,0 +1,35 @@
+/// Reads of the platform's own evidence: the audit log, and what it says about consumption.
+namespace sre.evidence
+
+/// What an audited read or tool call was about.
+pub struct Subject { pub operation: str, pub action: str, pub resource_type: str, pub resource_id: str }
+
+/// The audit event of a request that carries no model evidence. `shown` says whether the caller,
+/// the resource and the decision belong in it; a denial that shows names its cause.
+pub fn event(c: sre.gate.Call, end: sre.gate.Ended, about: Subject, stage: str, shown: bool, reason: Option<str>) -> sre.gate.Event
+    needs { sre.Runtime, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let e = sre.gate.Event {
+        event_id: sre.gate.new_id()?,
+        occurred_at: sre.time.now(),
+        operation: about.operation.clone(),
+        action: about.action.clone(),
+        stage: stage.clone(),
+        outcome: if end.status < 400 { "success" } else { "error" },
+        reason: reason.clone(),
+        status: end.status,
+        latency_ms: end.latency_ms,
+        correlation: sre.gate.correlation(c.request_id, []),
+    }
+    if !shown { return e }
+    if c.caller is .Some(caller) { e.identity = sre.gate.identity_json(caller) }
+    e.resource = sre.gate.resource_json(about.resource_type, "${about.resource_type}/${about.resource_id}")
+    if c.decision is .Some(decision) {
+        e.policy_decision = sre.gate.decision_json(decision)
+        if decision is .Deny(cause) {
+            e.outcome = "denied"
+            e.reason = .Some("no_matching_grant")
+            if stage == "authorization" && (end.status == 403 || end.status == 404) { e.denial = .Some(cause.name()) }
+        }
+    }
+    e
+}

@@ -1,0 +1,198 @@
+/// The Telegram gateway process and its operator commands.
+///
+///     chat gateway                                  answer updates and drain the outbox
+///     chat link --principal ID [--ttl-seconds N]    a one-time link for one chat
+///     chat links | unlink CHAT_ID                   list or revoke linked chats
+///     chat digest [--until ISO]                     queue the digest now
+///
+/// The gateway also queues the daily digest at `TELEGRAM_DIGEST_HOUR` (default 8, `off` disables)
+/// in `TELEGRAM_DIGEST_TIMEZONE`, else `TELEGRAM_TIMEZONE`, else UTC. Messages tell time in
+/// `TELEGRAM_TIMEZONE`, else the digest's zone, and link to the console when `CONSOLE_PUBLIC_URL`
+/// is set. It holds no executor key, agent key or credential to act as someone.
+namespace sre.chat
+
+priv enum Command { Gateway, Links, Unlink(i64), Digest(Option<Moment>), Link { principal: str, ttl: i64 } }
+
+priv const USAGE: str = "usage: chat gateway | links | unlink CHAT_ID | digest [--until ISO_WITH_ZONE] | link --principal ID [--ttl-seconds 1..86400]"
+
+/// `--name value` or `--name=value` pairs, all of them in `known`; the last of a repeated one.
+priv fn options(args: [str], known: [str]) -> Option<Map<str, str>> {
+    let out: Map<str, str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let eq = args[i].find("=") catch { _ => args[i].len() }
+        let name = args[i][0..eq].clone()
+        if !sre.json.one_of(name, known) { return .None }
+        if eq < args[i].len() { out.insert(name, args[i][eq + 1..].clone()) } else {
+            i += 1
+            if i >= args.len() || args[i].starts_with("--") { return .None }
+            out.insert(name, args[i].clone())
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn read_command(args: Vec<str>) -> Option<Command> {
+    if args.is_empty() { return .None }
+    let rest = args.slice(1, args.len())
+    match args[0] {
+        "gateway" => if rest.is_empty() { .Some(.Gateway) } else { .None }
+        "links" => if rest.is_empty() { .Some(.Links) } else { .None }
+        "unlink" => {
+            if rest.len() != 1 { return .None }
+            .Some(.Unlink(std.num.parse_i64(rest[0]) catch { _ => return .None }))
+        }
+        "digest" => {
+            let given = options(rest, ["--until"]) ?? return .None
+            match given.lookup("--until") {
+                .Some(text) => .Some(.Digest(.Some(moment(text) ?? return .None)))
+                .None => .Some(.Digest(.None))
+            }
+        }
+        "link" => {
+            let given = options(rest, ["--principal", "--ttl-seconds"]) ?? return .None
+            let ttl = std.num.parse_i64(given.lookup("--ttl-seconds") ?? "900") catch { _ => return .None }
+            if ttl < 1 || ttl > 86_400 { return .None }
+            .Some(.Link { principal: given.lookup("--principal") ?? return .None, ttl })
+        }
+        _ => .None
+    }
+}
+
+/// The first of these settings that is set and not empty.
+priv fn first_set(names: [str], fallback: str) -> str needs { std.sys.Env } {
+    for name in names { if std.sys.Env.var(name) is .Some(value) && !value.is_empty() { return value.clone() } }
+    fallback.clone()
+}
+
+priv fn no_slash(url: str) -> str {
+    let out = url.clone()
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// Why the process ends without having done its work.
+priv struct Halt { why: str }
+
+priv struct Gateway { bot: Bot, look: Look, poll_seconds: u64, digest_hour: Option<i64>, digest_zone: str }
+
+priv fn read_gateway(bot: Bot, look: Look, digest_zone: str) -> Gateway needs { std.sys.Env } fails { Halt } {
+    let seconds = std.num.parse_u64(first_set(["TELEGRAM_POLL_TIMEOUT_SECONDS"], "25")) catch { _ => fail Halt { why: "TELEGRAM_POLL_TIMEOUT_SECONDS must be a whole number" } }
+    let hour = first_set(["TELEGRAM_DIGEST_HOUR"], "8")
+    let digest_hour: Option<i64> = if hour == "off" { .None } else {
+        let n = std.num.parse_i64(hour) catch { _ => -1 }
+        if n < 0 || n > 23 { fail Halt { why: "TELEGRAM_DIGEST_HOUR must be 0..23 or off" } }
+        .Some(n)
+    }
+    Gateway { bot: bot.clone(), look: look.clone(), poll_seconds: seconds, digest_hour, digest_zone: digest_zone.clone() }
+}
+
+/// Runs until a signal. A stop finishes the message being sent; only a kill mid-send repeats it.
+priv fn serve(g: Gateway)
+    needs { sql.Db, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio } fails { Halt } {
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { _ => fail Halt { why: "signals cannot be watched" } }
+    defer signals.close() ?? ()
+    let me = g.bot.username() catch { Undelivered { why, .. } => fail Halt { why } }
+    std.sys.Stdio.eprintln("telegram gateway started as @$me")
+    let stopping = std.sync.Latch.new(1)
+    let lost = false
+    scope {
+        let polling = fork { poll(g.bot, g.look, g.poll_seconds, stopping) }
+        let digests = fork { if g.digest_hour is .Some(hour) { daily_digest(hour, g.digest_zone, stopping) } }
+        loop {
+            match try deliver_next(g.bot, g.look) {
+                .Ok(true) => if (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) { break }
+                .Ok(false) => if (try std.sys.Signals.wait(signals, .Some(500_000_000))) is .Ok(.Some(_)) { break }
+                .Err(_) => {
+                    lost = true
+                    break
+                }
+            }
+        }
+        stopping.count_down()
+        // The long poll is not worth waiting for: what it would bring stays unconfirmed.
+        digests.join_ok()
+        polling.cancel()
+    }
+    if lost { fail Halt { why: "the outbox cannot be read" } }
+}
+
+priv fn act(command: Command, bot: Bot, look: Look, digest_zone: str)
+    needs { sql.Db, http.Client, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.Stdio } fails { Halt } {
+    let storage = Halt { why: "the database refused the command" }
+    match command {
+        .Gateway => serve(read_gateway(bot, look, digest_zone)?)?
+        .Links => {
+            let out: Vec<str> = []
+            for l in links() catch { _ => fail storage } { out.push("${l.chat_id} linked ${l.linked_at.isoformat()} as ${l.principal_id ?? "nobody"}") }
+            say(if out.is_empty() { "no chats" } else { std.text.join(out, "\n") })
+        }
+        .Unlink(chat) => {
+            let removed = unlink(chat) catch { _ => fail storage }
+            say("chat $chat ${if removed { "unlinked" } else { "was not linked" }}")
+        }
+        .Digest(given) => {
+            let until = given ?? at_utc(sre.time.now())
+            let queued = queue_digest(until, digest_zone) catch { _ => fail storage }
+            say("digest up to ${until.isoformat()} ${if queued { "queued" } else { "had nothing to tell" }}")
+        }
+        .Link { principal, ttl } => {
+            let me = bot.username() catch { Undelivered { why, .. } => fail Halt { why } }
+            let (code, expires) = issue_link_code(ttl, principal) catch {
+                NoSuchHuman {} => fail Halt { why: "$principal is not an active human principal" }
+                _ => fail storage
+            }
+            say("https://t.me/$me?start=$code (expires ${expires.isoformat()})")
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$line\n") catch { _ => std.sys.Stdio.eprintln(line) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let .Some(command) = read_command(std.os.args()) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let url = first_set(["DATABASE_URL"], "")
+        let token = first_set(["TELEGRAM_BOT_TOKEN"], "")
+        let needs_bot = command is .Gateway || command is .Link { .. }
+        if url.is_empty() || (needs_bot && token.is_empty()) {
+            std.sys.Stdio.eprintln("DATABASE_URL and TELEGRAM_BOT_TOKEN are required")
+            return 1
+        }
+        let bot = Bot { url: no_slash(first_set(["TELEGRAM_API_URL"], "https://api.telegram.org")), token }
+        let look = Look {
+            zone: first_set(["TELEGRAM_TIMEZONE", "TELEGRAM_DIGEST_TIMEZONE"], "UTC"),
+            console: no_slash(trimmed(first_set(["CONSOLE_PUBLIC_URL"], ""))),
+        }
+        let digest_zone = first_set(["TELEGRAM_DIGEST_TIMEZONE", "TELEGRAM_TIMEZONE"], "UTC")
+        // Plain HTTP and private addresses reach a local Bot API server.
+        let outbound = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 2 }
+        try {
+            let pool = sql.pg.Pool.open(sql.pg.PoolConfig { max_size: 4, ..sql.pg.PoolConfig.from_pg(pg.Config.from_url(url)?) })?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool), http.DnsLookup, http.Client.Reactor(outbound) } {
+                act(command, bot, look, digest_zone) catch { Halt { why } => {
+                    std.sys.Stdio.eprintln(why)
+                    return 1
+                } }
+            }
+            0
+        } catch { _ => { std.sys.Stdio.eprintln("the chat gateway could not start; check DATABASE_URL"); 1 } }
+    }
+}
+
+test "a command takes its own options only" {
+    assert read_command(["gateway"]) is .Some(.Gateway) && read_command(["links"]) is .Some(.Links)
+    assert read_command([]) is .None && read_command(["gateway", "x"]) is .None && read_command(["nope"]) is .None
+    assert read_command(["unlink", "-100123"]) is .Some(.Unlink(-100123)) && read_command(["unlink", "x"]) is .None
+    assert read_command(["link", "--principal", "demo-human"]) is .Some(.Link { .. })
+    assert read_command(["link"]) is .None && read_command(["link", "--principal=a", "--ttl-seconds", "0"]) is .None
+    assert read_command(["digest", "--until", "2026-12-01T08:00:00Z"]) is .Some(.Digest(.Some(_)))
+    assert read_command(["digest", "--until", "2026-12-01T08:00:00"]) is .None
+}

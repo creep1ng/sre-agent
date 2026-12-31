@@ -1,0 +1,127 @@
+/// The single input the investigator sends to the gateway on each step.
+namespace sre.investigation
+
+priv fn language_name(language: str) -> str { if language == "en" { "English" } else { "Spanish" } }
+
+/// The declared fields of an incident state the model may read; the rest is left out.
+pub fn project_context(state: std.json.Value) -> std.json.Value {
+    let alert = sre.doc.object_at(state, "alert")
+    let hypotheses = sre.doc.items_at(state, "hypotheses").map({ h => sre.doc.object([
+        ("hypothesis_id", sre.doc.get(h, "hypothesis_id") ?? .Null), ("statement", sre.doc.get(h, "statement") ?? .Null), ("confidence", sre.doc.get(h, "confidence") ?? .Null),
+        ("status", sre.doc.get(h, "status") ?? .Null), ("supporting_evidence", sre.doc.list(sre.doc.items_at(h, "supporting_evidence"))),
+    ]) })
+    let evidence = sre.doc.items_at(state, "evidence").map({ e => {
+        let o = std.json.object()
+        for key in ["evidence_id", "source", "tool", "query", "time_window", "summary"] { o.push(key, sre.doc.get(e, key) ?? .Null) }
+        // Only empty evidence says so.
+        if sre.doc.truthy(e, "empty") { o.push("empty", .Bool(true)) }
+        o.finish()
+    } })
+    sre.doc.object([
+        ("incident_id", sre.doc.get(state, "incident_id") ?? .Null), ("state", sre.doc.get(state, "state") ?? .Null),
+        ("alert", sre.doc.object([("service", sre.doc.get(alert, "service") ?? .Null), ("severity", sre.doc.get(alert, "severity") ?? .Null), ("summary", sre.doc.get(alert, "summary") ?? .Null)])),
+        ("hypotheses", sre.doc.list(hypotheses)), ("evidence", sre.doc.list(evidence)),
+    ])
+}
+
+/// Whether the projection has what an investigation needs.
+pub fn is_investigable(context: std.json.Value) -> bool {
+    let alert = sre.doc.object_at(context, "alert")
+    sre.doc.filled(alert, "service") is .Some(_) && sre.triage.is_severity(sre.doc.str_at(alert, "severity") ?? "") && sre.doc.filled(alert, "summary") is .Some(_)
+}
+
+/// An approved mitigation without its absent members: what ran and what must hold now.
+pub fn project_mitigation(strategy: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    for key in ["description", "verification_check"] { o.push(key, sre.doc.get(strategy, key) ?? .Null) }
+    if sre.doc.get(strategy, "operation") is .Some(op) && sre.doc.is_object(op) { o.push("operation", full_operation(op)) }
+    if sre.doc.get(strategy, "execution") is .Some(ran) && sre.doc.is_object(ran) {
+        let e = std.json.object()
+        for key in ["outcome", "before_image", "after_image", "executed_at"] { if sre.doc.get(ran, key) is .Some(v) && !(v is .Null) { e.push(key, v) } }
+        o.push("execution", e.finish())
+    }
+    o.finish()
+}
+
+pub fn full_operation(op: std.json.Value) -> std.json.Value {
+    sre.doc.object([("service", sre.doc.get(op, "service") ?? .Null), ("operation", sre.doc.get(op, "operation") ?? .Null), ("parameters", sre.doc.object_at(op, "parameters"))])
+}
+
+/// The service's catalog as the model sees it: never a flag's current value, which it must
+/// reach from measured evidence.
+priv fn offer_view(o: sre.execution.Offer, service: str) -> std.json.Value {
+    let flags = std.json.object()
+    for name in sre.doc.keys(o.flags) { flags.push(name, sre.doc.object([("allowed", sre.doc.get(sre.doc.object_at(o.flags, name), "allowed") ?? sre.doc.list([]))])) }
+    let operations = o.operations.map({ e => sre.doc.object([
+        ("operation", sre.doc.get(e, "operation") ?? .Null), ("parameters", sre.doc.list(sre.doc.items_at(e, "parameters"))), ("risk", sre.doc.object_at(e, "risk")),
+    ]) })
+    sre.doc.object([
+        ("service", sre.doc.text(service)), ("running_image", if o.running_image.is_empty() { .Null } else { sre.doc.text(o.running_image) }),
+        ("available_tags", sre.doc.list(o.tags.map({ t => sre.doc.text(t) }))), ("flags", flags.finish()), ("operations", sre.doc.list(operations)),
+    ])
+}
+
+pub fn assemble(r: Request, evidence: Vec<Evidence>, steps: Vec<Step>, steps_left: u64, feedback: str, refused: Vec<str>, now: sre.time.Ts) -> str {
+    let names = r.tools.map({ t => t.name.clone() })
+    names.sort()
+    let schemas = std.json.object()
+    for t in r.tools { schemas.push(t.name, t.schema) }
+    let shown = evidence.map({ e => {
+        let o = std.json.object()
+        o.push("evidence_id", sre.doc.text(e.id))
+        o.push("source", sre.doc.text(e.source))
+        o.push("tool", sre.doc.opt(e.tool))
+        o.push("query", sre.doc.opt(e.query))
+        o.push("time_window", sre.doc.opt(e.time_window))
+        o.push("summary", sre.doc.text(e.summary))
+        if e.empty { o.push("empty", .Bool(true)) }
+        o.finish()
+    } })
+    let calls: Vec<std.json.Value> = []
+    for s in steps {
+        let .Some(t) = s.tool else { continue }
+        let call = sre.doc.object([("tool", sre.doc.get(t, "tool") ?? .Null), ("arguments", sre.doc.get(t, "arguments") ?? .Null)])
+        if sre.doc.str_at(t, "tool") == .Some("bok.search") { sre.doc.set(mut call, "result", sre.doc.get(t, "result_summary") ?? .Null) }
+        calls.push(call)
+    }
+    let state = sre.doc.object([
+        ("objective", sre.doc.text(if r.mitigation is .Some(_) { "verify" } else { "investigate" })), ("steps_left", sre.doc.int(steps_left.to_i64())), ("incident", r.context.clone()),
+        ("authorized_tools", sre.doc.list(names.map({ n => sre.doc.text(n) }))), ("tool_schemas", schemas.finish()), ("collected_evidence", sre.doc.list(shown)), ("tool_calls", sre.doc.list(calls)),
+    ])
+    let parts: Vec<str> = []
+    let spoken = PROMPT_LANGUAGE.replace("{language}", language_name(r.language))
+    if r.mitigation is .Some(m) {
+        sre.doc.set(mut state, "mitigation", m)
+        // The model has no clock: without these it cannot size a window after the execution.
+        if (try sre.time.parse(sre.doc.str_at(sre.doc.object_at(m, "execution"), "executed_at") ?? "")) is .Ok(ran) {
+            let whole = sre.time.Ts { micros: now.micros - std.i64.rem_floor(now.micros, 1_000_000) }
+            sre.doc.set(mut state, "now", sre.doc.text(whole.isoformat()))
+            sre.doc.set(mut state, "seconds_since_execution", sre.doc.int(std.num.max(0, (now.micros - ran.micros) / 1_000_000)))
+        }
+        parts.push(PROMPT_VERIFY.clone())
+        parts.push(spoken)
+    } else {
+        parts.push(PROMPT_INSTRUCTIONS.clone())
+        parts.push(spoken)
+        let labels: [str; 3] = if r.language == "en" { ["Cause", "Mechanism", "Would refute it"] } else { ["Causa", "Mecanismo", "La refutaría"] }
+        parts.push(PROMPT_STATEMENT.replace("{0}", labels[0]).replace("{1}", labels[1]).replace("{2}", labels[2]))
+        if !r.collections.is_empty() {
+            sre.doc.set(mut state, "authorized_bok_collections", sre.doc.list(r.collections.map({ c => sre.doc.text(c) })))
+            parts.push(PROMPT_BOK.clone())
+        }
+        if r.offer is .Some(o) {
+            sre.doc.set(mut state, "service_operations", offer_view(o, sre.doc.str_at(sre.doc.object_at(r.context, "alert"), "service") ?? ""))
+            parts.push(PROMPT_OPERATIONS.clone())
+            if !r.collections.is_empty() { parts.push(PROMPT_BOK_FIRST.clone()) }
+            if !refused.is_empty() { sre.doc.set(mut state, "refused_mitigations", sre.doc.list(refused.map({ w => sre.doc.text(w) }))) }
+        } else if r.offer_unreadable { parts.push(PROMPT_UNAVAILABLE.clone()) }
+        if !r.failed.is_empty() {
+            sre.doc.set(mut state, "failed_mitigations", sre.doc.list(r.failed))
+            parts.push(PROMPT_FAILED.clone())
+        }
+        if evidence.any({ e => e.source == "incident_memory" }) || sre.doc.items_at(r.context, "evidence").any({ e => sre.doc.str_at(e, "source") == .Some("incident_memory") }) { parts.push(PROMPT_MEMORY.clone()) }
+    }
+    parts.push("State: ${sre.json.spaced(state)}")
+    if !feedback.is_empty() { parts.push("Your previous reply was rejected: $feedback. Reply again.") }
+    std.text.join(parts, "\n")
+}

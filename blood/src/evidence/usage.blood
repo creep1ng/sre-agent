@@ -1,0 +1,224 @@
+/// What requests consumed, as the audit log recorded it, for one request, incident or UTC month.
+namespace sre.evidence
+
+/// The one bound of a usage read.
+pub struct Selector { pub name: str, pub value: str }
+
+/// The most evidence rows a read may take: a larger scope is refused, never cut.
+priv const MAX_ROWS: u64 = 1000
+
+/// One `responses.create` event of a selected request.
+@derive(sql.Row)
+pub struct UsageRow {
+    pub event_id: str
+    pub stage: str
+    pub request_id: str
+    pub incident_ref: str
+    pub run_ref: Option<str>
+    pub consumption: Option<str>
+    /// Whether its run counts: another incident's row is evidence of a conflict, not a run.
+    pub selected: bool
+    /// The UTC month of the request's first event.
+    pub month: str
+}
+
+/// One request's evidence, reduced to what every event of it agrees on.
+pub struct RequestUsage {
+    pub request_id: str
+    pub month: str
+    pub consistent: bool
+    pub consumption: Option<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct Cost { amount: Option<str>, currency: Option<str>, nature: str, precision: Option<str>, price_versions: Vec<str> }
+@derive(std.Json)
+priv struct Totals {
+    input_tokens: Option<std.json.Number>
+    output_tokens: Option<std.json.Number>
+    total_tokens: Option<std.json.Number>
+    cost: Cost
+}
+@derive(std.Json)
+priv struct Coverage { status: str, known: u64, incomplete: u64, unknown: u64 }
+@derive(std.Json)
+priv struct Month { month: str, request_count: u64 }
+@derive(std.Json)
+priv struct Usage {
+    filter: std.json.Value
+    request_count: u64
+    incident_runs: u64
+    months: Vec<Month>
+    totals: Totals
+    coverage: Coverage
+}
+
+/// `0001-01` to `9999-11`: every month whose end is still a year of four digits.
+pub fn is_month(s: str) -> bool {
+    if s.len() != 7 || s.byte(4) != '-' { return false }
+    for i in [0u64, 1u64, 2u64, 3u64, 5u64, 6u64] { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    let month = s[5..].clone()
+    s[0..4] != "0000" && month.cmp("01") is .Equal | .Greater && month.cmp("12") is .Equal | .Less && s != "9999-12"
+}
+
+/// The first instant of a month, and of the next.
+priv fn month_bounds(month: str) -> (sre.time.Ts, sre.time.Ts) fails { sql.Error } {
+    try {
+        let year = std.num.parse_i64(month[0..4])?
+        let number = std.num.parse_i64(month[5..])?
+        let last = number == 12
+        // Padded with a leading 1, which the slices drop.
+        let padded = "${10_000 + year + (if last { 1 } else { 0 })}-${100 + (if last { 1 } else { number + 1 })}"
+        (sre.time.parse("$month-01T00:00:00Z")?, sre.time.parse("${padded[1..5]}-${padded[7..9]}-01T00:00:00Z")?)
+    } catch { _ => fail sql.Error.Usage }
+}
+
+/// The evidence of the selected requests, oldest request first; `None` when it is too much.
+///
+/// Requests are chosen first and then every event of each is read, so an event that contradicts
+/// the others stays visible.
+pub fn evidence_rows(by: Selector) -> Option<Vec<UsageRow>> needs { sql.Db, sre.Runtime } fails { sql.Error } {
+    let request = sql.frag("(correlation ->> 'request_id')")
+    let source = sql"audit_events"
+    let first = sql"min(occurred_at) OVER (PARTITION BY $request)"
+    let reference: Option<str> = .None
+    let chosen = match by.name {
+        "request_id" => sql"$request = ${by.value}"
+        "incident_id" => {
+            let r = sre.gate.reference("incident_id", by.value)
+            reference = .Some(std.json.encode(r))
+            sql"$request IN (SELECT $request FROM audit_events WHERE operation = 'responses.create' AND ((correlation -> 'incident_ref') ->> 'digest') = ${r.digest} AND (correlation->'incident_ref'->>'key_version')::bigint = ${r.key_version} AND correlation->'incident_ref'->>'algorithm' = ${r.algorithm})"
+        }
+        _ => {
+            let (start, end) = month_bounds(by.value)?
+            source = sql"audit_events JOIN (SELECT $request AS id, min(occurred_at) AS first_at FROM audit_events WHERE operation = 'responses.create' GROUP BY 1) requests ON requests.id = $request"
+            first = sql"requests.first_at"
+            sql"requests.first_at >= $start AND requests.first_at < $end"
+        }
+    }
+    let rows = sql"SELECT event_id, stage, request_id, incident_ref, run_ref, consumption, selected, to_char(first_at AT TIME ZONE 'UTC', 'YYYY-MM') AS month FROM (SELECT event_id, occurred_at, stage, $request AS request_id, COALESCE(correlation->'incident_ref', 'null')::text AS incident_ref, NULLIF(correlation->'run_ref', 'null')::text AS run_ref, NULLIF(consumption, 'null')::text AS consumption, ($reference::jsonb IS NULL OR correlation->'incident_ref' = $reference::jsonb) AS selected, $first AS first_at FROM $source WHERE operation = 'responses.create' AND $chosen) evidence ORDER BY first_at, request_id, occurred_at, event_id LIMIT ${MAX_ROWS.to_i64() + 1}".query_as<UsageRow>()?
+    if rows.len() > MAX_ROWS { .None } else { .Some(rows) }
+}
+
+/// One entry per request, in the order of the rows.
+pub fn reconcile(rows: Vec<UsageRow>) -> Vec<RequestUsage> fails { sql.Error } {
+    let out: Vec<RequestUsage> = []
+    let from: u64 = 0
+    while from < rows.len() {
+        let to = from
+        let consistent = true
+        while to < rows.len() && rows[to].request_id == rows[from].request_id {
+            if rows[to].consumption != rows[from].consumption || rows[to].incident_ref != rows[from].incident_ref { consistent = false }
+            to += 1
+        }
+        let consumption: Option<std.json.Value> = .None
+        if consistent && rows[from].consumption is .Some(text) { consumption = .Some(sre.json.parse(text) ?? fail sql.Error.Decode) }
+        out.push(RequestUsage { request_id: rows[from].request_id.clone(), month: rows[from].month.clone(), consistent, consumption })
+        from = to
+    }
+    out
+}
+
+/// The selector as the answer repeats it.
+pub fn filter_json(by: Selector) -> std.json.Value {
+    let o = std.json.object()
+    o.push(by.name, .Str(by.value.clone()))
+    o.finish()
+}
+
+/// A member complete consumption always has.
+priv fn required(v: std.json.Value, name: str) -> std.json.Value fails { sql.Error } {
+    match sre.json.member(v, name) {
+        .Some(found) if !(found is .Null) => found
+        _ => fail sql.Error.Decode
+    }
+}
+
+priv fn total_of(known: Vec<std.json.Value>, name: str) -> std.json.Number fails { sql.Error } {
+    let sum = std.bigint.BigInt.zero()
+    for one in known {
+        let .Number(n) = required(one, name)? else { fail sql.Error.Decode }
+        sum = sum.add(std.bigint.BigInt.parse(n.text) catch { _ => fail sql.Error.Decode })
+    }
+    std.json.Number { text: sum.to_str() }
+}
+
+/// Totals are given only when every request reported all of its consumption, and the cost only
+/// under one price version: a partial sum would read as the whole.
+pub fn aggregate(by: Selector, rows: Vec<UsageRow>) -> std.json.Value fails { sql.Error } {
+    let runs: Set<str> = []
+    for row in rows { if row.selected && row.run_ref is .Some(run) { let _ = runs.insert(run.clone()) } }
+    let requests = reconcile(rows)?
+    let known: Vec<std.json.Value> = []
+    let incomplete: u64 = 0
+    let months: Vec<Month> = []
+    for r in requests {
+        // Requests come in the order of their months.
+        let at = months.len()
+        if at > 0 && months[at - 1].month == r.month { months[at - 1].request_count += 1 } else { months.push(Month { month: r.month.clone(), request_count: 1 }) }
+        let .Some(used) = r.consumption else { continue }
+        match sre.json.member(used, "availability") {
+            .Some(.Str(state)) if state == "complete" => known.push(used.clone())
+            .Some(.Str(state)) if state == "partial" => { incomplete += 1 }
+            _ => ()
+        }
+    }
+    let unknown = requests.len() - known.len() - incomplete
+    let status = if incomplete > 0 || (unknown > 0 && known.len() > 0) { "partial" } else if unknown > 0 { "unknown" } else { "complete" }
+    let whole = status == "complete" && requests.len() > 0
+    let versions: Vec<str> = []
+    for used in known {
+        let .Str(version) = required(required(used, "pricing_context")?, "price_version")? else { fail sql.Error.Decode }
+        if !sre.json.one_of(version, versions) { versions.push(version.clone()) }
+    }
+    versions.sort()
+    let amount: Option<str> = .None
+    if whole && versions.len() == 1 {
+        let sum = sre.responses.Dec.zero()
+        for used in known {
+            let .Str(billed) = required(used, "billed_usd")? else { fail sql.Error.Decode }
+            sum = sum.add(sre.responses.Dec.parse(billed) ?? fail sql.Error.Decode)
+        }
+        amount = .Some(sum.text())
+    }
+    let priced = amount is .Some(_)
+    sre.json.tree(Usage {
+        filter: filter_json(by),
+        request_count: requests.len(),
+        incident_runs: runs.len(),
+        months,
+        totals: Totals {
+            input_tokens: if whole { .Some(total_of(known, "input_tokens")?) } else { .None },
+            output_tokens: if whole { .Some(total_of(known, "output_tokens")?) } else { .None },
+            total_tokens: if whole { .Some(total_of(known, "total_tokens")?) } else { .None },
+            cost: Cost {
+                amount,
+                currency: if priced { .Some("USD") } else { .None },
+                nature: "billed",
+                precision: if priced { .Some("exact") } else { .None },
+                price_versions: versions,
+            },
+        },
+        coverage: Coverage { status, known: known.len(), incomplete, unknown },
+    })
+}
+
+priv fn row(request: str, consumption: str, incident: str = "null") -> UsageRow {
+    UsageRow { event_id: "e", stage: "response", request_id: request.clone(), incident_ref: incident.clone(), run_ref: .None, consumption: .Some(consumption.clone()), selected: true, month: "2026-12" }
+}
+
+test "costs add exactly, and one incomplete request hides the totals" {
+    let whole = r#"{"availability":"complete","input_tokens":1,"output_tokens":2,"total_tokens":3,"billed_usd":"0.10","pricing_context":{"price_version":"v"}}"#
+    let other = whole.replace("0.10", "0.0000000000000000000000000000000000002")
+    let by = Selector { name: "month", value: "2026-12" }
+    let both = sre.json.canonical(aggregate(by, [row("a", whole), row("b", other)])?)
+    assert both.contains(r#""amount":"0.1000000000000000000000000000000000002""#) && both.contains(r#""total_tokens":6"#)
+    let conflict = sre.json.canonical(aggregate(by, [row("a", whole), row("a", other), row("b", whole)])?)
+    assert conflict.contains(r#""amount":null"#) && conflict.contains(r#""status":"partial""#) && conflict.contains(r#""request_count":2}"#)
+}
+
+test "a month ends where the next begins" {
+    let (start, end) = month_bounds("2026-12")?
+    assert start.iso() == "2026-12-01T00:00:00Z" && end.iso() == "2027-01-01T00:00:00Z"
+    assert is_month("9999-11") && !is_month("9999-12") && !is_month("0000-01") && !is_month("2026-13") && !is_month("2026-1")
+}

@@ -1,0 +1,92 @@
+/// Approve or reject a proposed mitigation from a linked chat with one tap.
+///
+/// A button's data is `a:` or `r:` plus the opaque token of one decision message. The token is
+/// bound to the link it was sent to and to what that message shows. This process only verifies the
+/// tap and queues the console's own command for the human the link names; the API carries it out
+/// and writes the outcome back.
+namespace sre.chat
+
+/// Telegram keeps a callback waiting for a few seconds only; an operation may take longer, and then
+/// the decision message tells the result.
+priv const WAIT_NS: u64 = 8_000_000_000
+priv const WORKING: str = "Recibido: aplicando tu decisión; el mensaje se actualizará con el resultado."
+
+@derive(sql.Row)
+priv struct Tapped { principal_id: Option<str>, display_name: Option<str>, payload: str, message_id: i64 }
+
+@derive(sql.Row)
+priv struct Answered { status_code: i64, error_code: Option<str> }
+
+/// The choice and the token of a button's data.
+priv fn button(data: str) -> Option<(str, str)> {
+    if data.len() != 34 || !(data.starts_with("a:") || data.starts_with("r:")) { return .None }
+    let token = data[2..].clone()
+    if !sre.vocabulary.all(token, { c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') }) { return .None }
+    .Some((data[0..1].clone(), token))
+}
+
+/// Queues the decision once and answers with its outcome, or that it is under way.
+priv fn tap(look: Look, chat: Option<i64>, user: Option<i64>, data: str) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { Broken, sql.Error } {
+    let .Some((choice, token)) = button(data) else { return "Este botón no es válido: no se decidió nada." }
+    let found = sql"SELECT l.principal_id, p.display_name, m.payload, m.message_id FROM incident.chat_links l JOIN incident.chat_outbox m ON m.chat_id = l.chat_id AND m.kind = 'mitigation_decision' AND m.payload ->> 'token' = $token AND m.payload ->> 'link' = l.code_sha256 LEFT JOIN principals p ON p.principal_id = l.principal_id WHERE l.chat_id = $chat AND l.telegram_user_id = $user".query_opt<Tapped>()?
+    let .Some(link) = found else { return "Este chat no está vinculado a esta decisión: no se decidió nada." }
+    let .Some(principal) = link.principal_id else { return "Vuelve a vincular este chat a tu usuario para decidir desde aquí." }
+    let payload = document(.Some(link.payload.clone()))
+    let key = "telegram-$choice-$token"
+    let who = std.json.object()
+    who.push("reference_version", .Str("1.0.0"))
+    who.push("principal_id", .Str(principal.clone()))
+    who.push("display_name", match link.display_name { .Some(name) => .Str(name.clone()), .None => std.json.Value.Null })
+    let body = std.json.object()
+    body.push("command", .Str(if choice == "a" { "approve_mitigation" } else { "reject_mitigation" }))
+    body.push("actor", .Str("human"))
+    body.push("actor_reference", who.finish())
+    body.push("expected_incident_version", need(payload, "incident_version")?)
+    queue_tap(key, chat, link.message_id, principal, payload, body.finish())?
+    let deadline = std.sys.Clock.now() + WAIT_NS
+    let answered = outcome_of(key)?
+    while answered is .None {
+        if std.sys.Clock.now() >= deadline { return WORKING }
+        std.sys.Clock.sleep(std.time.millis(250))
+        answered = outcome_of(key)?
+    }
+    let .Some(got) = answered else { return WORKING }
+    let code = got.error_code ?? ""
+    if refusal_reason(code) is .Some(why) { return "No se aplicó: $why ($code)." }
+    if code == "incident_changed" { return CHANGED }
+    let now = mitigation_decision(look, payload)?
+    if !asks_decision(now.keyboard) {
+        // Decided, by this tap or before it: the answer is the current state.
+        let lines = lines_of(now.text)
+        let last = lines[lines.len() - 1].clone()
+        for line in lines { if line.contains(" por ") && line.contains(" desde ") { last = line.clone() } }
+        return last
+    }
+    match got.status_code {
+        401 => "Tu usuario ya no está activo: no se decidió nada."
+        403 => "No tienes permiso para decidir esta mitigación: no se decidió nada."
+        _ => "No se pudo decidir; inténtalo de nuevo o decide en la consola."
+    }
+}
+
+/// Queues one verified tap. The same button tapped again waits for the same outcome once it
+/// decided; after one that decided nothing it is sent again, as a console retry would be: the
+/// grant, the executor or the incident may have changed.
+priv fn queue_tap(key: str, chat: Option<i64>, message: i64, principal: str, payload: std.json.Value, body: std.json.Value)
+    needs { sql.Db } fails { Broken, sql.Error } {
+    let incident = need_text(payload, "incident_id")?
+    let run = need_text(payload, "run_id")?
+    let text = std.json.encode(body)
+    let _ = sql"INSERT INTO incident.chat_taps (idempotency_key, chat_id, decision_message_id, principal_id, incident_id, run_id, body) VALUES ($key, $chat, $message, $principal, $incident, $run, $text::jsonb) ON CONFLICT (idempotency_key) DO UPDATE SET queued_at = clock_timestamp(), claimed_at = NULL, attempts = 0, done_at = NULL, status_code = NULL, error_code = NULL WHERE incident.chat_taps.status_code >= 400".exec()?
+}
+
+priv fn outcome_of(key: str) -> Option<Answered> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT status_code, error_code FROM incident.chat_taps WHERE idempotency_key = $key AND done_at IS NOT NULL".query_opt<Answered>()?
+}
+
+test "only a choice and a whole token make a button" {
+    assert button("a:0123456789abcdef0123456789abcdef") is .Some(_)
+    assert button("x:0123456789abcdef0123456789abcdef") is .None
+    assert button("a:0123456789ABCDEF0123456789abcdef") is .None && button("a:01") is .None && button("") is .None
+}

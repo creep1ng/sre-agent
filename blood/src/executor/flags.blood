@@ -1,0 +1,55 @@
+/// `flag.set`: the demo's fault flags, through the flag listener on the demo instance.
+///
+/// The listener writes only the fault flags its manifest declares, and only back to their
+/// baseline variant, so nothing here can turn a fault on. It has its own token.
+namespace sre.executor
+
+priv fn flag_call(c: Settings, method: http.Method, path: str, body: Option<std.json.Value> = .None) -> std.json.Value
+    needs { http.Client } fails { Fault } {
+    if c.flags_url.is_empty() || c.flags_token.is_empty() {
+        fail stop(503, "flags_unavailable", "the demo's flag listener is not configured", true)
+    }
+    let silent = stop(503, "flags_unavailable", "the demo's flag listener did not answer", true)
+    let req = http.ClientRequest { method, url: "${c.flags_url}$path", timeout: PATIENCE }
+    if body is .Some(v) { req = req.with_json_body(std.json.encode(v)) }
+    let signed = req.with_header("Authorization", "Bearer ${c.flags_token}") catch { _ => fail Fault.Crash }
+    let got = http.Client.execute(signed) catch { _ => fail silent }
+    if got.status != 200 { fail stop(502, "execution_failed", "the flag listener answered ${got.status}") }
+    sre.json.parse(got.body) ?? fail Fault.Crash
+}
+
+/// The current variant of every flag the listener may write, as an object of texts.
+priv fn variants(c: Settings) -> std.json.Value needs { http.Client } fails { Fault } {
+    let .Object { keys, values } = need(flag_call(c, .Get, "/flags")?, "flags")? else { fail Fault.Crash }
+    let o = std.json.object()
+    for i in 0..keys.len() { o.push(keys.get(i), .Str(sre.json.spelled(values.get(i)))) }
+    o.finish()
+}
+
+priv fn flag_view(flag: str, variant: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("flag", text(flag))
+    o.push("variant", text(variant))
+    o.finish()
+}
+
+priv fn set_flag(c: Settings, s: Service, e: Execution) -> Outcome needs { http.Client, Journal } fails { Fault } {
+    let flag = parameter(e, "flag")
+    let variant = parameter(e, "variant")
+    let offered = false
+    let allowed: Vec<str> = []
+    for (name, options) in s.flags {
+        if name == flag && options.contains(variant) { offered = true }
+        allowed.push("$name=${std.text.join(options, "|")}")
+    }
+    if !offered { fail stop(422, "flag_not_allowed", "'${s.service}' may set only ${std.text.join(allowed, ", ")}") }
+    let now = variants(c)?
+    let .Some(current) = now.get_view(flag) else { fail stop(422, "flag_not_allowed", "the demo does not offer '$flag'") }
+    let before = flag_view(flag, sre.json.spelled(current))
+    if sre.json.spelled(current) == variant { return Outcome { name: "already_at_target", before: before.clone(), after: before } }
+    intend(e)?
+    let o = std.json.object()
+    o.push("variant", text(variant))
+    let written = flag_call(c, .Put, "/flags/$flag", .Some(o.finish()))?
+    Outcome { name: "flag_set", before, after: flag_view(flag, sre.json.spelled(need(written, "variant")?)) }
+}

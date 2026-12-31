@@ -1,0 +1,125 @@
+/// The executable incident workflow, read from its YAML contract at startup.
+namespace sre.incident
+
+pub const WORKFLOW_ID: str = "incident-response"
+pub const WORKFLOW_VERSION: str = "1.0.0"
+
+pub struct Transition {
+    pub id: str
+    pub source: str
+    pub target: str
+    pub actors: Vec<str>
+    pub requires_approval: bool
+    pub decision_point: Option<str>
+    pub outcomes: Vec<str>
+}
+
+pub struct Workflow {
+    pub states: Vec<str>
+    pub terminal: Vec<str>
+    pub transitions: Vec<Transition>
+}
+
+/// The contract is missing, malformed or of a version this runtime does not execute.
+@derive(Eq, Show)
+pub struct BadWorkflow { pub why: str }
+
+/// The one pinned workflow of this process.
+pub shareable service Flow {
+    fn transition(id: str) -> Option<Transition>
+    fn has_state(name: str) -> bool
+    fn is_terminal(name: str) -> bool
+    fn terminal_states() -> Vec<str>
+}
+
+pub layer Flow.Live(move workflow: Workflow): Flow {
+    fn transition(id: str) -> Option<Transition> { workflow.transitions.find({ t => t.id == id }) }
+    fn has_state(name: str) -> bool { workflow.states.contains(name) }
+    fn is_terminal(name: str) -> bool { workflow.terminal.contains(name) }
+    fn terminal_states() -> Vec<str> { workflow.terminal.clone() }
+}
+
+pub fn load_workflow(path: str) -> Workflow needs { std.sys.Fs } fails { BadWorkflow } {
+    let source = std.sys.Fs.read_text(path) catch { _ => fail BadWorkflow { why: "cannot read $path" } }
+    parse_workflow(source)?
+}
+
+pub fn parse_workflow(source: str) -> Workflow fails { BadWorkflow } {
+    let doc = yaml.Doc.parse(source) catch { _ => fail BadWorkflow { why: "not YAML" } }
+    let .Some(root) = doc.root_id() else { fail BadWorkflow { why: "empty document" } }
+    if scalar(doc, root, "workflow_id") != WORKFLOW_ID || scalar(doc, root, "workflow_version") != WORKFLOW_VERSION {
+        fail BadWorkflow { why: "unsupported workflow identity or version" }
+    }
+    let .Some(raw_states) = doc.get(root, "states") else { fail BadWorkflow { why: "no states" } }
+    let states = map_keys(doc, raw_states)
+    let terminal = strings(doc, root, "terminal_states")
+    for t in terminal { if !states.contains(t) { fail BadWorkflow { why: "undeclared terminal state $t" } } }
+    if !states.contains(scalar(doc, root, "initial_state")) { fail BadWorkflow { why: "undeclared initial state" } }
+    for name in states {
+        let .Some(state) = doc.get(raw_states, name) else { continue }
+        if (scalar(doc, state, "allows_agentic_step") == "true") != (scalar(doc, state, "agent_objective") != "") {
+            fail BadWorkflow { why: "state $name declares an objective without an agentic step, or the reverse" }
+        }
+    }
+    let .Some(raw) = doc.get(root, "transitions") else { fail BadWorkflow { why: "no transitions" } }
+    let transitions: Vec<Transition> = []
+    for i in 0..doc.child_count(raw) {
+        let .Some(t) = doc.at(raw, i) else { continue }
+        let id = scalar(doc, t, "id")
+        let source_state = scalar(doc, t, "from")
+        let target = scalar(doc, t, "to")
+        let actors = strings(doc, t, "actor")
+        if id.is_empty() || transitions.any({ seen => seen.id == id }) { fail BadWorkflow { why: "duplicate or empty transition" } }
+        if !states.contains(source_state) || !states.contains(target) || actors.is_empty() {
+            fail BadWorkflow { why: "transition $id is incomplete" }
+        }
+        let point = scalar(doc, t, "decision_point")
+        transitions.push(Transition {
+            id, source: source_state, target, actors,
+            requires_approval: scalar(doc, t, "requires_approval") == "true",
+            decision_point: if point.is_empty() { .None } else { .Some(point) },
+            outcomes: strings(doc, t, "on_outcome"),
+        })
+    }
+    Workflow { states, terminal, transitions }
+}
+
+priv fn scalar(doc: yaml.Doc, at: yaml.NodeId, key: str) -> str {
+    let .Some(id) = doc.get(at, key) else { return "" }
+    doc.as_str(id) ?? ""
+}
+
+/// A scalar or a list of scalars, as a list.
+priv fn strings(doc: yaml.Doc, at: yaml.NodeId, key: str) -> Vec<str> {
+    let .Some(id) = doc.get(at, key) else { return [] }
+    if doc.as_str(id) is .Some(one) { return [one] }
+    let out: Vec<str> = []
+    for i in 0..doc.child_count(id) { if doc.at(id, i) is .Some(item) { out.push(doc.as_str(item) ?? "") } }
+    out
+}
+
+priv fn map_keys(doc: yaml.Doc, at: yaml.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    let key = doc.first_child(at)
+    while key is .Some(k) {
+        out.push(doc.as_str(k) ?? "")
+        let value = doc.next_child(at, k)
+        key = if value is .Some(v) { doc.next_child(at, v) } else { .None }
+    }
+    out
+}
+
+test "the shipped workflow loads with its eleven states and thirteen transitions" {
+    provide { std.sys.SystemFs } {
+        let w = load_workflow("../agent/workflows/incident-response.yaml")?
+        assert w.states.len() == 11 && w.terminal.len() == 3 && w.transitions.len() == 13
+        let apply = w.transitions.find({ t => t.id == "apply_mitigation" }) ?? fail BadWorkflow { why: "missing" }
+        assert apply.requires_approval && apply.outcomes == ["approve"] && apply.actors == ["human"]
+        let reject = w.transitions.find({ t => t.id == "reject_mitigation" }) ?? fail BadWorkflow { why: "missing" }
+        assert reject.outcomes == ["reject", "request_changes"]
+    }
+}
+
+test "another version is refused" {
+    assert (try parse_workflow("workflow_id: incident-response\nworkflow_version: 9.0.0\n")).is_err()
+}

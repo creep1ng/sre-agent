@@ -1,0 +1,106 @@
+/// The gate every governed operation goes through, in one fixed order: validate, authenticate,
+/// authorize, run the use case, write the terminal audit, respond.
+///
+/// A route is a plain function over a [[Call]]. Its use case takes the [[Admitted]] only
+/// [[Call.admit]] makes, so a denied request cannot reach it: it would not compile.
+namespace sre.gate
+
+/// A route's own wording of the gate's refusals.
+pub struct Refusals {
+    pub denied: Refusal
+    /// What a storage failure while admitting answers; `None` lets it out as a 500.
+    pub unavailable: Option<Refusal> = .None
+    pub unauthenticated: Refusal
+    pub audit_unavailable: Refusal
+}
+
+/// An authenticated, authorized caller. Only the gate makes one.
+pub struct Admitted {
+    pub caller: Caller
+    pub decision: Decision
+    priv proof: ()
+}
+
+/// One request on its way through the gate, and what its audit will say.
+pub struct Call {
+    pub request_id: str
+    pub started_ns: i64
+    pub stage: str = "validation"
+    pub caller: Option<Caller> = .None
+    pub decision: Option<Decision> = .None
+    /// The status already audited inside the use case's transaction, or not to be audited.
+    pub settled: Option<u16> = .None
+    /// The audit reason of an answer that is not a [[Refusal]].
+    pub reason: Option<str> = .None
+    /// A valid credential of an inactive principal, refused as unauthenticated.
+    pub inactive: bool = false
+}
+
+/// How a request ended.
+pub struct Ended {
+    pub status: u16
+    pub code: Option<str>
+    pub latency_ms: i64
+}
+
+pub fn Call.open(request_id: str) -> Call needs { std.sys.Clock } {
+    Call { request_id: request_id.clone(), started_ns: std.sys.Clock.now().to_i64() }
+}
+
+pub fn Call.latency_ms(c: Call) -> i64 needs { std.sys.Clock } {
+    std.num.max(0, (std.sys.Clock.now().to_i64() - c.started_ns) / 1_000_000)
+}
+
+/// Authenticates the bearer credential and evaluates `s`. An inactive principal is not
+/// authenticated.
+pub fn Call.admit(mut c: Call, req: http.Request, s: Scope, refusals: Refusals) -> Admitted
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { Refused, sql.Error } {
+    c.stage = "authentication"
+    let found: Option<Caller> = match bearer_key(req) {
+        .Some(key) => authenticate(key) catch { e => stored(refusals, e)? }
+        .None => .None
+    }
+    let .Some(caller) = found else { fail refusals.unauthenticated.clone().stop() }
+    c.admit_as(caller, s, refusals)?
+}
+
+/// Evaluates `s` for a caller known by other means than a bearer credential: the human a chat
+/// link names.
+pub fn Call.admit_as(mut c: Call, caller: Caller, s: Scope, refusals: Refusals) -> Admitted
+    needs { sql.Db } fails { Refused, sql.Error } {
+    if caller.principal.status != "active" {
+        c.inactive = true
+        fail refusals.unauthenticated.clone().stop()
+    }
+    c.caller = .Some(caller.clone())
+    c.stage = "authorization"
+    let decision = evaluate(caller.principal, s) catch { e => stored(refusals, e)? }
+    c.decision = .Some(decision.clone())
+    if !decision.allowed() { fail refusals.denied.clone().stop() }
+    c.stage = "response"
+    Admitted { caller: caller.clone(), decision, proof: () }
+}
+
+/// Fails as the route words a storage failure; it never returns.
+priv fn stored<T>(refusals: Refusals, e: sql.Error) -> T fails { Refused, sql.Error } {
+    match refusals.unavailable {
+        .Some(why) => fail why.clone().stop()
+        .None => fail e
+    }
+}
+
+/// The answer of a request and how it ended, for the route's auditor.
+pub fn Call.end(mut c: Call, move outcome: Result<http.Response, Refusal>) -> (http.Response, Ended)
+    needs { std.sys.Clock } {
+    let latency_ms = c.latency_ms()
+    match move outcome {
+        .Ok(answer) => {
+            let status = answer.status
+            (answer, Ended { status, code: .None, latency_ms })
+        }
+        .Err(why) => {
+            if why.stage is .Some(stage) { c.stage = stage.clone() }
+            (why.response(c.request_id), Ended { status: why.status, code: .Some(why.code.clone()), latency_ms })
+        }
+    }
+}

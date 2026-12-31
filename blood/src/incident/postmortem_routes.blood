@@ -1,0 +1,113 @@
+/// Writing, reviewing and reading the postmortem. Reading the progress is not reading the text:
+/// content and review comments leave only with `run.read_context`.
+namespace sre.incident
+
+priv const NO_POSTMORTEM: str = "The principal is not authorized for this postmortem operation."
+
+priv fn view(p: Postmortem, with_content: bool) -> std.json.Value {
+    let current = p.review_version == .Some(p.version)
+    let review = sre.doc.object([
+        ("status", sre.doc.text(if current { p.outcome ?? "pending" } else { "pending" })),
+        ("reviewed_version", if p.review_version is .Some(v) { sre.doc.int(v) } else { .Null }),
+        ("reviewer_id", sre.doc.opt(p.reviewer_id)),
+        ("reviewed_at", if p.reviewed_at is .Some(t) { sre.doc.text(t.isoformat()) } else { .Null }),
+    ])
+    if with_content { sre.doc.set(mut review, "comment", sre.doc.opt(p.comment)) }
+    let out = sre.doc.object([
+        ("postmortem_id", sre.doc.text(p.postmortem_id)), ("incident_id", sre.doc.text(p.incident_id)), ("version", sre.doc.int(p.version)),
+        ("run_ids", p.run_ids.value.clone()), ("updated_by", sre.doc.text(p.edited_by)), ("created_at", sre.doc.text(p.created_at.isoformat())),
+        ("updated_at", sre.doc.text(p.updated_at.isoformat())), ("review", review), ("content_included", sre.doc.flag(with_content)),
+    ])
+    if with_content { sre.doc.set(mut out, "content", p.content.value) }
+    out
+}
+
+priv fn conflict() -> sre.gate.Refused { sre.gate.refusal(409, "postmortem_version_conflict", "The postmortem changed; reload the current version.").stop() }
+priv fn not_open() -> sre.gate.Refused { sre.gate.refusal(409, "postmortem_not_open", "The incident is not in the postmortem state.").stop() }
+priv fn absent() -> sre.gate.Refused { sre.gate.refusal(404, "postmortem_not_found", "The incident has no persisted postmortem.").stop() }
+
+/// Writers and reviewers are people: an agent holding the grant is still refused.
+priv fn person(a: sre.gate.Admitted) -> str fails { sre.gate.Refused } {
+    if a.caller.principal.kind != "human" { fail sre.gate.refusal(403, "not_authorized", NO_POSTMORTEM).stop() }
+    a.caller.principal.principal_id.clone()
+}
+
+/// An integer member of a body, or `None` for anything else.
+priv fn version_of(body: std.json.Value, key: str, least: i64) -> i64 fails { sre.gate.Refused } {
+    let v = sre.doc.int_at(body, key) ?? fail invalid()
+    if v < least { fail invalid() }
+    v
+}
+
+priv fn write_postmortem(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let incident_id = req.param(0) ?? ""
+    let body = json_body(req)
+    if !sre.vocabulary.is_identifier(incident_id) || (try sre.json.closed(body, ["expected_version", "content"])).is_err() || !sre.doc.has(body, "content") { fail invalid() }
+    let expected = version_of(body, "expected_version", 0)?
+    let content = sre.doc.get(body, "content") ?? .Null
+    let cited = validate_postmortem(content) catch { BadPostmortem { why } => fail sre.gate.refusal(422, "invalid_postmortem", why).stop() }
+    let a = admit(mut c, req, "run.command", NO_POSTMORTEM)?
+    let actor = person(a)?
+    let now = sre.time.now()
+    let saved = try { sql.tx { mut tx => provide { sql.InTx(tx.id()) } {
+        let _ = get_postmortem(incident_id, true)?
+        let state = existing(incident_id)?.state.value.clone()
+        let id = sre.doc.filled(sre.doc.object_at(state, "postmortem"), "postmortem_id") ?? ""
+        if sre.doc.str_at(state, "state") != .Some("postmortem") || id.is_empty() { fail not_open() }
+        if known_events(incident_id, cited)? != cited.len() {
+            fail sre.gate.refusal(422, "unknown_event_reference", "A cited event does not exist in this incident.").stop()
+        }
+        save_postmortem(id, incident_id, expected, content, list_run_ids(incident_id)?, actor, now)?
+        get_postmortem(incident_id)?
+    } }? } catch { Rejected { .. } => fail conflict(), e => fail e }
+    http.Response.json(if expected == 0 { 201 } else { 200 }, view(saved ?? fail sql.Error.Internal, false))
+}
+
+priv fn add_review(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let incident_id = req.param(0) ?? ""
+    let body = json_body(req)
+    if !sre.vocabulary.is_identifier(incident_id) || (try sre.json.closed(body, ["version", "outcome", "comment"])).is_err() { fail invalid() }
+    let version = version_of(body, "version", 1)?
+    let outcome = sre.doc.str_at(body, "outcome") ?? ""
+    let comment = sre.json.opt_text(body, "comment") catch { _ => fail invalid() }
+    if !sre.json.one_of(outcome, ["approved", "changes_requested"]) || !sre.json.sized(comment ?? "", 0, 2000) { fail invalid() }
+    let a = admit(mut c, req, "run.approve", NO_POSTMORTEM)?
+    let reviewer = person(a)?
+    let now = sre.time.now()
+    let reviewed = sql.tx { mut tx => provide { sql.InTx(tx.id()) } {
+        let found = get_postmortem(incident_id, true)?
+        if sre.doc.str_at(existing(incident_id)?.state.value, "state") != .Some("postmortem") { fail not_open() }
+        let .Some(p) = found else { fail absent() }
+        if p.version != version { fail conflict() }
+        review_postmortem(p.postmortem_id, version, outcome, reviewer, comment, now)?
+        get_postmortem(incident_id)?
+    } }?
+    http.Response.json(201, view(reviewed ?? fail sql.Error.Internal, false))
+}
+
+priv fn read_postmortem(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let incident_id = req.param(0) ?? ""
+    if !sre.vocabulary.is_identifier(incident_id) { fail invalid() }
+    let a = admit(mut c, req, "run.read", NO_POSTMORTEM)?
+    let scope = sre.gate.scope("run.read_context", "incident_workflow", WORKFLOW_ID)
+    scope.pinned = true
+    let reads_content = sre.gate.evaluate(a.caller.principal, scope)?.allowed()
+    let _ = existing(incident_id)?
+    http.Response.json(200, view(get_postmortem(incident_id)? ?? fail absent(), reads_content))
+}
+
+/// The incident memory change log: what entered, when and from which incident.
+priv fn read_memory(mut c: sre.gate.Call, req: http.Request) -> http.Response
+    needs { sql.Db, sre.Runtime, std.sys.Clock } fails { sre.gate.Refused, sql.Error } {
+    let _ = admit(mut c, req, "run.read_context", NO_POSTMORTEM)?
+    let changes = memory_changes()?.map({ m => sre.doc.object([
+        ("memory_id", sre.doc.text(m.memory_id)), ("operation", sre.doc.text("added")), ("incident_id", sre.doc.text(m.incident_id)),
+        ("source_record", sre.doc.text("/v1/incidents/${m.incident_id}/postmortem")), ("postmortem_id", sre.doc.text(m.postmortem_id)),
+        ("postmortem_version", sre.doc.int(m.postmortem_version)), ("close_event_id", sre.doc.text(m.close_event_id)), ("service", sre.doc.text(m.service)),
+        ("signal", sre.doc.opt(m.signal)), ("indexed_at", sre.doc.text(m.indexed_at.isoformat())), ("content", sre.doc.text(m.content)),
+    ]) })
+    http.Response.json(200, sre.doc.object([("changes", sre.doc.list(changes))]))
+}
